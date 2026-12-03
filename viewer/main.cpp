@@ -417,8 +417,11 @@ public:
         case T::MousePress:
             if (!st || !scene.contains(e.pos) || drag_button_ >= 0) return false;
             drag_button_ = e.button;
-            pan_ = e.button == slikui::MouseRight || e.button == slikui::MouseMiddle || e.shift();
-            if (!pan_) {
+            // right: zoom; middle or shift: pan; otherwise rotate
+            drag_ = e.button == slikui::MouseRight                          ? drag_mode::zoom
+                    : e.button == slikui::MouseMiddle || e.shift() ? drag_mode::pan
+                                                                     : drag_mode::rotate;
+            if (drag_ == drag_mode::rotate) {
                 // the arcball fills the pane under the press (the left or
                 // right half in compare mode)
                 slikui::Rect pane = scene;
@@ -434,9 +437,11 @@ public:
             return true;
         case T::MouseMove:
             if (drag_button_ < 0) return false;
-            if (pan_)
+            if (drag_ == drag_mode::pan)
                 st->cam.pan(e.delta.x, e.delta.y, st->mode == view_mode::compare ? scene.w * 0.5f : scene.w,
                             scene.h);
+            else if (drag_ == drag_mode::zoom)
+                st->cam.zoom(-e.delta.y / kPixelsPerZoomTick);  // drag up to zoom in
             else
                 st->cam.rotate_to(e.pos.x - ball_cx_, ball_cy_ - e.pos.y);
             return true;
@@ -457,8 +462,12 @@ public:
     const char* widget_type() const override { return "RemesherViewport"; }
 
 private:
+    enum class drag_mode { rotate, pan, zoom };
+    // vertical drag distance equivalent to one scroll-wheel step
+    static constexpr float kPixelsPerZoomTick = 20.f;
+
     int drag_button_ = -1;
-    bool pan_ = false;
+    drag_mode drag_ = drag_mode::rotate;
     float ball_cx_ = 0, ball_cy_ = 0;  // arcball centre for the current drag
 };
 
@@ -949,7 +958,7 @@ int main(int argc, char** argv) {
     // ----- overlays inside the 3D view -----
     root.caption_left = &add_overlay(root, "", &ui.caption_left);
     root.caption_right = &add_overlay(root, "", &ui.caption_right);
-    root.hint = &add_overlay(root, "drag: rotate  |  right-drag or shift-drag: pan  |  scroll: zoom", nullptr);
+    root.hint = &add_overlay(root, "drag: rotate  |  right-drag or scroll: zoom  |  middle-drag or shift-drag: pan", nullptr);
 
     // Ctrl+R / Cmd+R remeshes now
     for (unsigned mod : {unsigned(slikui::ModCtrl), unsigned(slikui::ModSuper)}) {

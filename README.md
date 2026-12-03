@@ -85,7 +85,7 @@ On the sample meshes, the input flip cuts the number of output triangles under 1
 <path>/remesher$ ./bin/remesher_viewer meshes/gear2.obj --up z
 ```
 
-Controls: drag to rotate (arcball: drag near the edge of the view to roll), right-drag or shift-drag to pan, scroll to zoom, Ctrl/Cmd+R to remesh.
+Controls: drag to rotate (arcball: drag near the edge of the view to roll), right-drag up or down or scroll to zoom, middle-drag or shift-drag to pan, Ctrl/Cmd+R to remesh.
 
 The "Degenerate triangles" section highlights problem triangles in both meshes, each kind in its own colour, with counts for the input and the result. "Previous" and "Next" move the camera to them one at a time:
 
@@ -130,7 +130,7 @@ trimesh::remesh(opts, coords, tris, out_coords, out_tris);
 | `src/` | library sources and the command line tool (`main.cpp`) |
 | `viewer/` | the interactive viewer (`remesher_viewer`) |
 | `tests/` | unit tests, run via CTest |
-| `meshes/` | sample input models |
+| `meshes/` | sample input models (sources of the non-CAD ones in `meshes/SOURCES.md`) |
 | `third_party/` | vendored dependencies: `utilities` helper headers, `slikui` UI library |
 
 ## Example outputs
