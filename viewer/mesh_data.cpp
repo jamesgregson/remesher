@@ -145,4 +145,31 @@ quality_stats compute_quality(const mesh_data& m) {
     return q;
 }
 
+degeneracy_report find_degeneracies(const mesh_data& m, double thin_angle) {
+    // a triangle is a cap rather than a needle if its largest angle exceeds this
+    constexpr double kCapAngle = 150.0;
+    // zero area up to rounding: |cross| <= eps * longest edge^2
+    constexpr double kZeroArea = 1e-10;
+
+    degeneracy_report r;
+    for (int t = 0; t < m.num_triangles(); t++) {
+        const vec p[3] = {point(m, m.tris[3 * t]), point(m, m.tris[3 * t + 1]), point(m, m.tris[3 * t + 2])};
+        const double e[3] = {(p[1] - p[0]).length(), (p[2] - p[1]).length(), (p[0] - p[2]).length()};
+        const double longest = std::max({e[0], e[1], e[2]});
+        degeneracy kind;
+        if (std::min({e[0], e[1], e[2]}) == 0.0) {
+            kind = degeneracy::coincident;
+        } else if ((p[1] - p[0]).cross(p[2] - p[0]).length() <= kZeroArea * longest * longest) {
+            kind = degeneracy::zero_area;
+        } else {
+            const double a[3] = {corner_angle(p[0], p[1], p[2]), corner_angle(p[1], p[2], p[0]),
+                                 corner_angle(p[2], p[0], p[1])};
+            if (std::min({a[0], a[1], a[2]}) * 180.0 / kPi >= thin_angle) continue;
+            kind = std::max({a[0], a[1], a[2]}) * 180.0 / kPi > kCapAngle ? degeneracy::cap : degeneracy::needle;
+        }
+        r.tris[int(kind)].push_back(t);
+    }
+    return r;
+}
+
 }  // namespace viewer

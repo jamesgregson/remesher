@@ -1,0 +1,24 @@
+#ifndef TRIMESH_PLANAR_FLIP_H
+#define TRIMESH_PLANAR_FLIP_H
+
+#include <vector>
+
+namespace trimesh {
+
+// Improves the triangulation of the flat regions of a mesh without changing
+// its shape. Each interior edge whose two triangles are coplanar and form a
+// convex quad is flipped to the quad's other diagonal if that raises the
+// smallest angle of the pair. This repeats until no such flip remains, which
+// makes each flat region a Delaunay triangulation of its vertices. It cleans
+// up the slivers that CAD exports produce on planar faces.
+//
+// coords: flat xyz coordinates. tris: 0-based triangle indices, three per
+// triangle, rewritten in place. Triangles keep their position in the array
+// and their orientation. Returns the number of flips made.
+//
+// Throws std::invalid_argument if a triangle index is out of range.
+int flip_planar_edges(const std::vector<double>& coords, std::vector<int>& tris);
+
+}  // namespace trimesh
+
+#endif

@@ -40,6 +40,9 @@ Optional parameters:
   -size   <Real>    [OPTIONAL] edge length as fraction of bounding box longest side, default: 0.02
   -feat   <Real>    [OPTIONAL] feature threshold, degrees, default: 45
   -iters  <Integer> [OPTIONAL] number of remeshing iterations to perform, default: 10
+  -noflip           [OPTIONAL] don't flip edges between coplanar input triangles before remeshing, default: off
+  -noangleflip      [OPTIONAL] don't flip non-feature edges to improve angles after each iteration, default: off
+  -novalence        [OPTIONAL] don't collapse edges between two valence-5 vertices, default: off
 ```
 
 For example:
@@ -49,6 +52,14 @@ For example:
 ```
 
 Input must be a triangle mesh in OBJ format. Edges whose dihedral angle exceeds `-feat` degrees (and all boundary edges) are preserved as sharp features; use `-feat 180` to disable feature detection for smooth models.
+
+Three steps improve triangle shapes and connectivity. All are on by default:
+
+- **Input flip** (turn off with `-noflip`). CAD exports often split flat faces into slivers. Before remeshing, wherever two input triangles are coplanar and form a convex quad, their shared edge is flipped to the other diagonal if that raises the smallest angle of the pair. This only changes how flat faces are split into triangles, never the shape, and gives the remesher better triangles to project onto.
+- **Angle flips after each iteration** (turn off with `-noangleflip`). Non-feature edges are flipped where that raises the smallest angle of their two triangles. An edge qualifies only if it and the new diagonal both have a dihedral angle under 20% of `-feat`. A flip is skipped if it would fold the surface or make any edge around it a feature.
+- **Valence-5 pair collapse** (turn off with `-novalence`). Each iteration, an edge joining two ordinary (non-feature) vertices that each have five neighbours is collapsed into one six-neighbour vertex at the edge's midpoint on the surface. The collapse is skipped if a triangle would invert or tilt past `-feat`, or if any triangle around the merged vertex would get an angle under 10°. On the sample meshes it raises the share of six-neighbour vertices by 3–7 points and cuts the number of 5–5 edges by 30–100%.
+
+On the sample meshes, the input flip cuts the number of output triangles under 1° by 30–40%. The angle flips lower the share of triangles with an angle under 30° on most meshes, for example from 22% to 9% on `9x1_ratio_plate` and from 27% to 1% on `core_xy_axis_end`. Together these steps leave 20–25% fewer triangles at the same edge length, because well-shaped triangles cover the surface with fewer of them.
 
 `run_suite.py` remeshes the sample models in `meshes/` into `output/`:
 
@@ -66,7 +77,16 @@ Input must be a triangle mesh in OBJ format. Edges whose dihedral angle exceeds 
 <path>/remesher$ ./bin/remesher_viewer meshes/gear2.obj --up z
 ```
 
-Controls: drag to orbit, right-drag or shift-drag to pan, scroll to zoom, Ctrl/Cmd+R to remesh. Use "Save remeshed mesh..." to write the result as OBJ.
+Controls: drag to orbit, right-drag or shift-drag to pan, scroll to zoom, Ctrl/Cmd+R to remesh.
+
+The "Degenerate triangles" section highlights problem triangles in both meshes, each kind in its own colour, with counts for the input and the result. "Previous" and "Next" move the camera to them one at a time:
+
+- **Coincident vertices**: two corners at the same position (a zero-length edge)
+- **Zero-area caps**: three distinct corners on one straight line
+- **Thin caps**: smallest angle below the threshold (default 1°) and one angle above 150°, so a corner lies almost on the opposite edge
+- **Needles**: smallest angle below the threshold and no angle near 180°, so one edge is much shorter than the others
+
+Markers on the far side of the surface are drawn dimmed. Use "Save remeshed mesh..." to write the result as OBJ.
 
 The viewer is built with [slikui](https://github.com/jamesgregson/slikui) (vendored in `third_party/slikui/`) and needs GLFW and OpenGL 3.3 (macOS or Linux). If GLFW isn't found, CMake skips the viewer and builds everything else. Install it with `brew install glfw` (macOS) or `apt install libglfw3-dev` (Debian/Ubuntu).
 
@@ -85,13 +105,15 @@ std::vector<int>    out_tris;    // 0-based vertex indices, 3 per triangle
 trimesh::remesh(opts, coords, tris, out_coords, out_tris);
 ```
 
+`opts.flip_planar_input`, `opts.flip_for_angles` and `opts.collapse_valence5_pairs` control these steps. To apply the input flip on its own, call `trimesh::flip_planar_edges(coords, tris)` from `planar_flip.h`.
+
 `obj_io.h` provides `trimesh::load_obj` and `trimesh::save_obj`. Errors are reported by throwing standard exceptions.
 
 ## Layout
 
 | Path | Contents |
 |---|---|
-| `include/` | public headers: `remesher.h` (API), `mesh.h` (mesh data structure), `obj_io.h` |
+| `include/` | public headers: `remesher.h` (API), `mesh.h` (mesh data structure), `obj_io.h`, `planar_flip.h` |
 | `src/` | library sources and the command line tool (`main.cpp`) |
 | `viewer/` | the interactive viewer (`remesher_viewer`) |
 | `tests/` | unit tests, run via CTest |

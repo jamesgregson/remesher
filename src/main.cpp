@@ -40,8 +40,15 @@ int main(int argc, const char** argv) {
     clopts.add_optional_parameter("-size",   ARGUMENT_DOUBLE, &relative_size,      1, "edge length as fraction of bounding box longest side");
     clopts.add_optional_parameter("-feat",   ARGUMENT_DOUBLE, &opts.feature_angle, 1, "feature threshold, degrees");
     clopts.add_optional_parameter("-iters",  ARGUMENT_INT,    &opts.iterations,    1, "number of remeshing iterations to perform");
+    bool no_input_flip = false, no_angle_flip = false, no_valence_collapse = false;
+    clopts.add_optional_parameter("-noflip",     ARGUMENT_FLAG, &no_input_flip, 0, "don't flip edges between coplanar input triangles before remeshing");
+    clopts.add_optional_parameter("-noangleflip", ARGUMENT_FLAG, &no_angle_flip, 0, "don't flip non-feature edges to improve angles after each iteration");
+    clopts.add_optional_parameter("-novalence", ARGUMENT_FLAG, &no_valence_collapse, 0, "don't collapse edges between two valence-5 vertices");
     if (!clopts.parse(argc, argv))
         return 1;
+    opts.flip_planar_input = !no_input_flip;
+    opts.flip_for_angles = !no_angle_flip;
+    opts.collapse_valence5_pairs = !no_valence_collapse;
 
     const std::string input_file = input_arg;
     const std::string output_file = output_arg;

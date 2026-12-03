@@ -4,9 +4,10 @@
 // live, side by side with the input. Remeshing runs on a worker thread so
 // the UI stays responsive; a newer request cancels an older one.
 //
-// Usage: remesher_viewer [mesh.obj] [--up x|y|z] [--snapshot out.ppm]
+// Usage: remesher_viewer [mesh.obj] [--up x|y|z] [--snapshot out.ppm [--focus-next]]
 //   --snapshot renders one frame once the first remesh finishes, writes it
-//   as a PPM image and exits (handy for docs and smoke tests).
+//   as a PPM image and exits (handy for docs and smoke tests). With
+//   --focus-next the camera first moves to the first degenerate triangle.
 
 #include "slikui.hpp"  // also brings in system OpenGL and, with GLFW available, the window wrapper
 
@@ -110,6 +111,9 @@ struct params {
     int iterations = 10;
     bool refine_features = true;
     bool coarsen_features = true;
+    bool flip_planar_input = true;
+    bool flip_for_angles = true;
+    bool collapse_valence5_pairs = true;
 };
 
 struct app_state {
@@ -141,7 +145,40 @@ struct app_state {
     double dirty_since = 0;
     bool features_dirty = false;
     bool ui_dirty = true;
+
+    // degenerate triangle highlighting
+    float thin_angle = 1.f;  // degrees; smaller minimum angles count as caps/needles
+    bool show_degeneracy[kDegeneracyKinds] = {true, true, true, true};
+    degeneracy_report input_degeneracies, output_degeneracies;
+    bool degeneracies_dirty = false;
+    int focus_index = -1;  // position in the list stepped through by Previous/Next
 };
+
+const char* const kDegeneracyNames[kDegeneracyKinds] = {"Coincident vertices", "Zero-area caps", "Thin caps",
+                                                         "Needles"};
+// Hover text explaining a degeneracy kind; thin_angle is the current
+// threshold in degrees. Line breaks keep the tooltip narrow.
+std::string degeneracy_tip(degeneracy kind, float thin_angle) {
+    char angle[32];
+    std::snprintf(angle, sizeof angle, "%.1f", thin_angle);
+    switch (kind) {
+    case degeneracy::coincident:
+        return "Two of the triangle's corners are at exactly the same position,\n"
+               "so one edge has zero length and the triangle has no area.";
+    case degeneracy::zero_area:
+        return "The three corners are distinct but lie on one straight line,\n"
+               "so the triangle has no area: angles of 0, 0 and 180 degrees.";
+    case degeneracy::cap:
+        return std::string("Nearly flattened: the smallest angle is below ") + angle +
+               " degrees and one angle\n"
+               "is over 150 degrees, so one corner lies almost on the opposite edge.";
+    case degeneracy::needle:
+        return std::string("Long and thin: the smallest angle is below ") + angle +
+               " degrees and no angle is\n"
+               "near 180, so one edge is much shorter than the other two.";
+    }
+    return {};
+}
 
 std::string with_commas(long long n) {
     std::string s = std::to_string(n < 0 ? -n : n);
@@ -162,6 +199,9 @@ trimesh::remesher_options make_options(const app_state& st) {
     o.iterations = st.p.iterations;
     o.refine_features = st.p.refine_features;
     o.coarsen_features = st.p.coarsen_features;
+    o.flip_planar_input = st.p.flip_planar_input;
+    o.flip_for_angles = st.p.flip_for_angles;
+    o.collapse_valence5_pairs = st.p.collapse_valence5_pairs;
     return o;
 }
 
@@ -204,6 +244,8 @@ std::string load_mesh(app_state& st, const std::string& path) {
     st.box = compute_bounds(*m);
     st.input_quality = compute_quality(*m);
     st.input_gpu.set_surface(*m, st.box.center);
+    st.degeneracies_dirty = true;
+    st.focus_index = -1;
     st.output = mesh_data{};
     st.output_gpu.release();
     st.cam.frame(float(st.box.radius));
@@ -227,6 +269,7 @@ std::string poll_jobs(app_state& st) {
     st.output_seconds = r.seconds;
     st.output_quality = compute_quality(st.output);
     st.output_gpu.set_surface(st.output, st.box.center);
+    st.degeneracies_dirty = true;
     st.features_dirty = true;
     return {};
 }
@@ -237,6 +280,52 @@ void refresh_features(app_state& st) {
     if (st.input) st.input_gpu.set_features(*st.input, feature_edges(*st.input, st.p.feature_angle), st.box.center);
     if (!st.output.empty())
         st.output_gpu.set_features(st.output, feature_edges(st.output, st.p.feature_angle), st.box.center);
+}
+
+void refresh_degeneracies(app_state& st) {
+    if (!st.degeneracies_dirty) return;
+    st.degeneracies_dirty = false;
+    st.input_degeneracies = st.input ? find_degeneracies(*st.input, st.thin_angle) : degeneracy_report{};
+    st.output_degeneracies = find_degeneracies(st.output, st.thin_angle);
+    if (st.input) st.input_gpu.set_degeneracies(*st.input, st.input_degeneracies, st.box.center);
+    if (!st.output.empty()) st.output_gpu.set_degeneracies(st.output, st.output_degeneracies, st.box.center);
+    st.ui_dirty = true;
+}
+
+// The mesh that Previous/Next step through: the input when only the input
+// is shown, otherwise the result (falling back to the input before there is
+// one).
+bool navigating_input(const app_state& st) {
+    return st.mode == view_mode::input || st.output.empty();
+}
+
+// The degenerate triangles of the visible kinds in that mesh, in kind order.
+std::vector<int> degenerate_list(const app_state& st) {
+    const degeneracy_report& r = navigating_input(st) ? st.input_degeneracies : st.output_degeneracies;
+    std::vector<int> out;
+    for (int k = 0; k < kDegeneracyKinds; k++)
+        if (st.show_degeneracy[k]) out.insert(out.end(), r.tris[k].begin(), r.tris[k].end());
+    return out;
+}
+
+// Moves the camera to the next (step = 1) or previous (-1) degenerate
+// triangle, close enough to see it against its neighbours.
+void focus_degeneracy(app_state& st, int step) {
+    const std::vector<int> list = degenerate_list(st);
+    if (list.empty()) {
+        st.focus_index = -1;
+        return;
+    }
+    const int n = int(list.size());
+    st.focus_index = st.focus_index < 0 ? (step > 0 ? 0 : n - 1) : ((st.focus_index + step) % n + n) % n;
+    const mesh_data& m = navigating_input(st) ? *st.input : st.output;
+    const int t = list[size_t(st.focus_index)];
+    float centre[3] = {0, 0, 0};
+    for (int c = 0; c < 3; c++)
+        for (int k = 0; k < 3; k++)
+            centre[k] += float((m.coords[3 * m.tris[3 * t + c] + k] - st.box.center[k]) / 3.0);
+    st.cam.focus(centre, float(6.0 * st.p.size * st.box.longest_side));
+    st.ui_dirty = true;
 }
 
 std::vector<std::string> sample_meshes() {
@@ -343,6 +432,20 @@ private:
     bool pan_ = false;
 };
 
+// A small filled square showing a highlight colour.
+class color_chip : public slikui::Widget {
+public:
+    explicit color_chip(const float* rgb)
+        : color_(std::uint8_t(rgb[0] * 255), std::uint8_t(rgb[1] * 255), std::uint8_t(rgb[2] * 255)) {}
+    slikui::Size measure(const slikui::Constraints& c) override { return c.clamp({12.f, 12.f}); }
+    bool stretch_cross() const override { return false; }
+    void paint(const slikui::PaintEnv& env) const override { env.list.rect(bounds, color_, 3.f); }
+    const char* widget_type() const override { return "ColorChip"; }
+
+private:
+    slikui::Color color_;
+};
+
 slikui::Panel& add_overlay(slikui::Widget& parent, const std::string& text, slikui::Label** label) {
     auto& p = parent.add<slikui::Panel>();
     p.set_padding(slikui::Padding::sym(10, 5));
@@ -367,6 +470,9 @@ struct ui_refs {
     slikui::Label* caption_right = nullptr;
     slikui::Dropdown* samples = nullptr;
     slikui::Button* save = nullptr;
+    slikui::Label* degeneracy_counts[kDegeneracyKinds] = {};
+    slikui::Row* degeneracy_rows[kDegeneracyKinds] = {};
+    slikui::Label* degeneracy_focus = nullptr;
 };
 
 void update_ui(app_state& st, ui_refs& ui) {
@@ -378,6 +484,29 @@ void update_ui(app_state& st, ui_refs& ui) {
     ui.remesh->set_text(running ? "Cancel" : "Remesh");
     ui.remesh->set_variant(running ? slikui::Button::Variant::Default : slikui::Button::Variant::Primary);
     ui.save->enabled = have_output;
+
+    for (int k = 0; k < kDegeneracyKinds; k++) {
+        // the tip shows wherever the pointer is on the row: slikui uses the
+        // innermost hovered widget's tooltip, so set it on every part
+        const std::string tip = degeneracy_tip(degeneracy(k), st.thin_angle);
+        ui.degeneracy_rows[k]->set_tooltip(tip);
+        for (auto& child : ui.degeneracy_rows[k]->children) child->set_tooltip(tip);
+
+        const int in = st.input ? st.input_degeneracies.count(degeneracy(k)) : 0;
+        ui.degeneracy_counts[k]->set_text(with_commas(in) + "  /  " +
+                                          (have_output ? with_commas(st.output_degeneracies.count(degeneracy(k)))
+                                                       : std::string("-")));
+    }
+    {
+        const int n = int(degenerate_list(st).size());
+        const char* which = navigating_input(st) ? "input" : "remeshed";
+        if (n == 0)
+            ui.degeneracy_focus->set_text(std::string("none shown in the ") + which + " mesh");
+        else if (st.focus_index < 0 || st.focus_index >= n)
+            ui.degeneracy_focus->set_text(with_commas(n) + " in the " + which + " mesh");
+        else
+            ui.degeneracy_focus->set_text(with_commas(st.focus_index + 1) + " of " + with_commas(n) + " (" + which + ")");
+    }
 
     if (running) {
         const int i = st.job->iteration(), n = st.job->total();
@@ -456,6 +585,7 @@ struct cli_args {
     std::string mesh;
     std::string snapshot;
     int up_axis = 2;
+    bool focus_next = false;
 };
 
 cli_args parse_args(int argc, char** argv) {
@@ -464,6 +594,8 @@ cli_args parse_args(int argc, char** argv) {
         const std::string arg = argv[i];
         if (arg == "--snapshot" && i + 1 < argc)
             a.snapshot = argv[++i];
+        else if (arg == "--focus-next")
+            a.focus_next = true;
         else if (arg == "--up" && i + 1 < argc)
             a.up_axis = std::clamp(argv[++i][0] - 'x', 0, 2);
         else
@@ -577,6 +709,30 @@ int main(int argc, char** argv) {
         st.p.coarsen_features = v;
         mark_dirty(st, now);
     });
+    sec_params.add<slikui::Checkbox>("Flip planar input edges", st.p.flip_planar_input)
+        .on_change([&](bool v) {
+            st.p.flip_planar_input = v;
+            mark_dirty(st, now);
+        })
+        .set_tooltip("Before remeshing, flip edges between flat input triangles\n"
+                     "where that raises the smallest angle. Removes slivers on\n"
+                     "planar faces without changing the shape.");
+    sec_params.add<slikui::Checkbox>("Flip edges for angles", st.p.flip_for_angles)
+        .on_change([&](bool v) {
+            st.p.flip_for_angles = v;
+            mark_dirty(st, now);
+        })
+        .set_tooltip("After each iteration, flip non-feature edges where that\n"
+                     "raises the smallest angle of the two triangles, unless\n"
+                     "the flip would create a new feature edge.");
+    sec_params.add<slikui::Checkbox>("Merge valence-5 pairs", st.p.collapse_valence5_pairs)
+        .on_change([&](bool v) {
+            st.p.collapse_valence5_pairs = v;
+            mark_dirty(st, now);
+        })
+        .set_tooltip("Each iteration, collapse edges joining two valence-5\n"
+                     "vertices into one valence-6 vertex, unless a triangle\n"
+                     "would invert or get an angle under 10 degrees.");
     auto& run_row = sec_params.add<slikui::Row>();
     run_row.set_gap(8);
     run_row.add<slikui::Checkbox>("Update automatically", st.auto_remesh).on_change([&](bool v) {
@@ -604,6 +760,7 @@ int main(int argc, char** argv) {
         .set_selected(size_t(st.mode))
         .on_change([&](size_t i) {
             st.mode = view_mode(i);
+            st.focus_index = -1;
             st.ui_dirty = true;
         });
     auto& up_row = sec_view.add<slikui::Row>();
@@ -619,6 +776,38 @@ int main(int argc, char** argv) {
         st.show_features = v;
     });
     sec_view.add<slikui::Button>("Reset view").on_click([&] { st.cam.frame(float(st.box.radius)); });
+
+    // Degeneracy
+    auto& sec_degen = acc.add_section("Degenerate triangles", true);
+    sec_degen.set_gap(8);
+    auto& degen_head = sec_degen.add<slikui::Row>();
+    degen_head.add<slikui::Spacer>();
+    degen_head.add<slikui::Label>("input  /  remeshed").set_color(ctx.theme().text_dim);
+    for (int k = 0; k < kDegeneracyKinds; k++) {
+        auto& row = sec_degen.add<slikui::Row>();
+        ui.degeneracy_rows[k] = &row;
+        row.set_gap(8);
+        row.add<color_chip>(degeneracy_color(degeneracy(k)));
+        row.add<slikui::Checkbox>(kDegeneracyNames[k], st.show_degeneracy[k])
+            .on_change([&st, k](bool v) {
+                st.show_degeneracy[k] = v;
+                st.focus_index = -1;
+                st.ui_dirty = true;
+            });
+        row.add<slikui::Spacer>();
+        ui.degeneracy_counts[k] = &row.add<slikui::Label>("");
+    }
+    add_param_slider(sec_degen, "Thin if smallest angle below", 0.1f, 20.f, st.thin_angle, "%.1f deg", [&](float v) {
+        st.thin_angle = v;
+        st.degeneracies_dirty = true;
+        st.focus_index = -1;
+    }).set_log_scale(true);
+    auto& nav = sec_degen.add<slikui::Row>();
+    nav.set_gap(8);
+    nav.add<slikui::Button>("Previous").on_click([&] { focus_degeneracy(st, -1); });
+    nav.add<slikui::Button>("Next").on_click([&] { focus_degeneracy(st, 1); });
+    ui.degeneracy_focus = &sec_degen.add<slikui::Label>("");
+    ui.degeneracy_focus->set_color(ctx.theme().text_dim);
 
     // Quality
     auto& sec_quality = acc.add_section("Quality", true);
@@ -684,6 +873,7 @@ int main(int argc, char** argv) {
         const std::string err = poll_jobs(st);
         if (!err.empty()) toast(err);
         refresh_features(st);
+        refresh_degeneracies(st);
         if (st.ui_dirty || st.job) {
             update_ui(st, ui);
             st.ui_dirty = false;
@@ -708,6 +898,8 @@ int main(int argc, char** argv) {
         for (draw_style* s : {&in_style, &out_style}) {
             s->wireframe = st.wireframe;
             s->features = st.show_features;
+            for (int k = 0; k < kDegeneracyKinds; k++) s->degeneracies[k] = st.show_degeneracy[k];
+            s->marker_size = 10.f * scale;
         }
         switch (st.mode) {
         case view_mode::input: gfx.draw(st.input_gpu, st.cam, sx, sy, sw, sh, in_style); break;
@@ -724,6 +916,11 @@ int main(int argc, char** argv) {
 
         ctx.render(false);  // no background fill: the scene shows through
 
+        if (snapshot_pending && args.focus_next && st.focus_index < 0 && !st.job && !st.dirty && !st.output.empty() &&
+            !degenerate_list(st).empty()) {
+            focus_degeneracy(st, 1);
+            continue;  // render once more with the new camera
+        }
         if (snapshot_pending && !st.job && !st.dirty && !st.output.empty()) {
             const bool ok = write_ppm(args.snapshot, fw, fh);
             std::printf("%s %s\n", ok ? "wrote" : "could not write", args.snapshot.c_str());

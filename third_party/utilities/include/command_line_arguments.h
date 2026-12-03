@@ -92,7 +92,7 @@ static bool command_line_get_argument( const int argc, const char **argv, const 
             switch( arg_type ){
                 case ARGUMENT_FLAG:
                     *((bool*)arg_data) = true;
-                    break;
+                    return true;
 				case ARGUMENT_BOOL:
                     for( k=0; k<count; k++ ){
                         if( strcmp( argv[i+1+k], "true" ) == 0 ){

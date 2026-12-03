@@ -48,6 +48,28 @@ struct quality_stats {
 
 quality_stats compute_quality(const mesh_data& m);
 
+// Kinds of degenerate or nearly degenerate triangle. Each triangle gets at
+// most one kind, checked in this order.
+enum class degeneracy {
+    coincident,  // two corners at the same position (a zero-length edge)
+    zero_area,   // three distinct corners on one line
+    cap,         // smallest angle below the threshold, one angle near 180:
+                 // a corner almost on the opposite edge
+    needle,      // smallest angle below the threshold, no angle near 180:
+                 // one edge much shorter than the other two
+};
+constexpr int kDegeneracyKinds = 4;
+
+// Triangle indices of each kind (indexed by int(degeneracy)).
+struct degeneracy_report {
+    std::vector<int> tris[kDegeneracyKinds];
+    int count(degeneracy d) const { return int(tris[int(d)].size()); }
+};
+
+// thin_angle: triangles whose smallest angle is below this many degrees
+// count as caps or needles.
+degeneracy_report find_degeneracies(const mesh_data& m, double thin_angle);
+
 }  // namespace viewer
 
 #endif

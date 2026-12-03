@@ -24,6 +24,24 @@ struct remesher_options {
     bool refine_features = true;
     bool coarsen_features = true;
 
+    // Before remeshing, flip edges between coplanar input triangles where
+    // that raises the smallest angle of the pair (see flip_planar_edges()).
+    // This removes slivers on flat faces without changing the shape, so
+    // projection and feature detection start from better triangles.
+    bool flip_planar_input = true;
+
+    // After each iteration, flip nearly flat edges (dihedral angle below 20%
+    // of feature_angle, before and after the flip) where that raises the
+    // smallest angle of the two adjacent triangles, as long as no edge
+    // around them would become a feature.
+    bool flip_for_angles = true;
+
+    // Each iteration, collapse edges between two valence-5 vertices into a
+    // single valence-6 vertex, if no triangle inverts and every triangle
+    // around the merged vertex keeps all its angles at 10 degrees or more.
+    // Only ordinary (non-feature) vertices take part.
+    bool collapse_valence5_pairs = true;
+
     // Called before each iteration with (iteration, total), 1-based.
     // It may throw to abort remeshing; the exception propagates out of
     // remesh() and the output vectors are left untouched.

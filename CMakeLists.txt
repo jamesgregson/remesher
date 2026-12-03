@@ -22,6 +22,7 @@ target_include_directories(utilities SYSTEM INTERFACE ${CMAKE_SOURCE_DIR}/third_
 add_library(remesher_lib STATIC
   src/mesh.cpp
   src/obj_io.cpp
+  src/planar_flip.cpp
   src/remesher.cpp
   include/mesh.h
   include/obj_io.h

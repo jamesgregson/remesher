@@ -113,6 +113,30 @@ out vec4 frag;
 void main() { frag = u_color; }
 )";
 
+// round markers with a dark rim, sized in pixels
+const char* kMarkerVs = R"(
+#version 330 core
+layout(location=0) in vec3 a_pos;
+uniform mat4 u_proj, u_view;
+uniform float u_size;
+void main() {
+    gl_Position = u_proj * u_view * vec4(a_pos, 1.0);
+    gl_PointSize = u_size;
+}
+)";
+
+const char* kMarkerFs = R"(
+#version 330 core
+uniform vec4 u_color;
+out vec4 frag;
+void main() {
+    float r = length(gl_PointCoord - vec2(0.5)) * 2.0;
+    if (r > 1.0) discard;
+    vec3 rgb = r > 0.7 ? vec3(0.05) : u_color.rgb;
+    frag = vec4(rgb, u_color.a);
+}
+)";
+
 // vertical gradient from a single fullscreen triangle
 const char* kBackgroundVs = R"(
 #version 330 core
@@ -228,8 +252,25 @@ void camera::pan(float dx, float dy, float viewport_w, float viewport_h) {
     for (int k = 0; k < 3; k++) target[k] += (-dx * right[k] + dy * up[k]) * scale;
 }
 
+// the model -> world rotation applied by view(): the model's up axis maps
+// to world +Y
+static void model_to_world(int up_axis, const float in[3], float out[3]) {
+    if (up_axis == 2) {  // (x, y, z) -> (x, z, -y)
+        out[0] = in[0], out[1] = in[2], out[2] = -in[1];
+    } else if (up_axis == 0) {  // (x, y, z) -> (-y, x, z)
+        out[0] = -in[1], out[1] = in[0], out[2] = in[2];
+    } else {
+        out[0] = in[0], out[1] = in[1], out[2] = in[2];
+    }
+}
+
+void camera::focus(const float model_point[3], float new_distance) {
+    model_to_world(up_axis, model_point, target);
+    distance = std::clamp(new_distance, scene_radius * 0.002f, scene_radius * 40.f);
+}
+
 void camera::zoom(float ticks) {
-    distance = std::clamp(distance * std::pow(0.88f, ticks), scene_radius * 0.05f, scene_radius * 40.f);
+    distance = std::clamp(distance * std::pow(0.88f, ticks), scene_radius * 0.002f, scene_radius * 40.f);
 }
 
 mat4 camera::world_view() const {
@@ -268,6 +309,11 @@ gpu_mesh& gpu_mesh::operator=(gpu_mesh&& o) noexcept {
         wire_ = o.wire_;
         feat_ = o.feat_;
         o.tri_ = o.wire_ = o.feat_ = buffer{};
+        for (int k = 0; k < kDegeneracyKinds; k++) {
+            degen_lines_[k] = o.degen_lines_[k];
+            degen_markers_[k] = o.degen_markers_[k];
+            o.degen_lines_[k] = o.degen_markers_[k] = buffer{};
+        }
     }
     return *this;
 }
@@ -303,6 +349,10 @@ void gpu_mesh::release() {
     free(tri_);
     free(wire_);
     free(feat_);
+    for (int k = 0; k < kDegeneracyKinds; k++) {
+        free(degen_lines_[k]);
+        free(degen_markers_[k]);
+    }
 }
 
 void gpu_mesh::set_surface(const mesh_data& m, const double origin[3]) {
@@ -336,6 +386,34 @@ void gpu_mesh::set_features(const mesh_data& m, const edge_list& features, const
     upload(feat_, f.data(), f.size(), line_components, 1);
 }
 
+void gpu_mesh::set_degeneracies(const mesh_data& m, const degeneracy_report& report, const double origin[3]) {
+    int components[] = {3};
+    for (int k = 0; k < kDegeneracyKinds; k++) {
+        std::vector<float> lines, markers;
+        for (int t : report.tris[k]) {
+            double centre[3] = {0, 0, 0};
+            for (int c = 0; c < 3; c++) {
+                push_point(lines, m, m.tris[3 * t + c], origin);
+                push_point(lines, m, m.tris[3 * t + (c + 1) % 3], origin);
+                for (int i = 0; i < 3; i++) centre[i] += m.coords[3 * m.tris[3 * t + c] + i] / 3.0;
+            }
+            for (int i = 0; i < 3; i++) markers.push_back(float(centre[i] - origin[i]));
+        }
+        upload(degen_lines_[k], lines.data(), lines.size(), components, 1);
+        upload(degen_markers_[k], markers.data(), markers.size(), components, 1);
+    }
+}
+
+const float* degeneracy_color(degeneracy kind) {
+    static const float colors[kDegeneracyKinds][3] = {
+        {1.00f, 0.25f, 0.85f},  // coincident: magenta
+        {1.00f, 0.22f, 0.22f},  // zero area: red
+        {1.00f, 0.90f, 0.20f},  // cap: yellow
+        {0.25f, 0.85f, 1.00f},  // needle: cyan
+    };
+    return colors[int(kind)];
+}
+
 // --------------------------------------------------------------------------
 // renderer
 // --------------------------------------------------------------------------
@@ -344,6 +422,7 @@ renderer::~renderer() {
     if (surface_prog_) glDeleteProgram(surface_prog_);
     if (line_prog_) glDeleteProgram(line_prog_);
     if (bg_prog_) glDeleteProgram(bg_prog_);
+    if (marker_prog_) glDeleteProgram(marker_prog_);
     if (bg_vao_) glDeleteVertexArrays(1, &bg_vao_);
 }
 
@@ -351,7 +430,10 @@ bool renderer::init() {
     surface_prog_ = build_program(kSurfaceVs, kSurfaceFs);
     line_prog_ = build_program(kLineVs, kLineFs);
     bg_prog_ = build_program(kBackgroundVs, kBackgroundFs);
-    if (!surface_prog_ || !line_prog_ || !bg_prog_) return false;
+    marker_prog_ = build_program(kMarkerVs, kMarkerFs);
+    if (!surface_prog_ || !line_prog_ || !bg_prog_ || !marker_prog_) return false;
+    mu_ = {glGetUniformLocation(marker_prog_, "u_proj"), glGetUniformLocation(marker_prog_, "u_view"),
+           glGetUniformLocation(marker_prog_, "u_color"), glGetUniformLocation(marker_prog_, "u_size")};
     su_ = {glGetUniformLocation(surface_prog_, "u_proj"), glGetUniformLocation(surface_prog_, "u_view"),
            glGetUniformLocation(surface_prog_, "u_color")};
     lu_ = {glGetUniformLocation(line_prog_, "u_proj"), glGetUniformLocation(line_prog_, "u_view"),
@@ -412,6 +494,34 @@ void renderer::draw(const gpu_mesh& mesh, const camera& cam, int x, int y, int w
             glBindVertexArray(mesh.feat_.vao);
             glDrawArrays(GL_LINES, 0, mesh.feat_.count);
         }
+
+        // degenerate triangles: outlines, then markers at their centres.
+        // Markers behind the surface are drawn dimmed so hidden problems
+        // can still be found.
+        for (int k = 0; k < kDegeneracyKinds; k++) {
+            if (!style.degeneracies[k] || !mesh.degen_lines_[k].count) continue;
+            const float* c = degeneracy_color(degeneracy(k));
+            glUniform4f(lu_.color, c[0], c[1], c[2], 1.f);
+            glBindVertexArray(mesh.degen_lines_[k].vao);
+            glDrawArrays(GL_LINES, 0, mesh.degen_lines_[k].count);
+        }
+        glEnable(GL_PROGRAM_POINT_SIZE);
+        glUseProgram(marker_prog_);
+        glUniformMatrix4fv(mu_.proj, 1, GL_FALSE, proj.m);
+        glUniformMatrix4fv(mu_.view, 1, GL_FALSE, view.m);
+        glUniform1f(mu_.size, style.marker_size);
+        for (int pass = 0; pass < 2; pass++) {
+            glDepthFunc(pass == 0 ? GL_GREATER : GL_LEQUAL);
+            for (int k = 0; k < kDegeneracyKinds; k++) {
+                if (!style.degeneracies[k] || !mesh.degen_markers_[k].count) continue;
+                const float* c = degeneracy_color(degeneracy(k));
+                glUniform4f(mu_.color, c[0], c[1], c[2], pass == 0 ? 0.35f : 1.f);
+                glBindVertexArray(mesh.degen_markers_[k].vao);
+                glDrawArrays(GL_POINTS, 0, mesh.degen_markers_[k].count);
+            }
+        }
+        glDepthFunc(GL_LEQUAL);
+        glDisable(GL_PROGRAM_POINT_SIZE);
         glDepthMask(GL_TRUE);
     }
 

@@ -31,6 +31,9 @@ struct camera {
     // dx, dy and the viewport size in the same units (e.g. points)
     void pan(float dx, float dy, float viewport_w, float viewport_h);
     void zoom(float ticks);
+    // centre the view on a point given in model coordinates (relative to
+    // the mesh centre), at the given distance
+    void focus(const float model_point[3], float new_distance);
 
     // model -> camera (includes the up-axis rotation)
     mat4 view() const;
@@ -55,6 +58,8 @@ public:
     // stored relative to origin to keep float precision near the model.
     void set_surface(const mesh_data& m, const double origin[3]);
     void set_features(const mesh_data& m, const edge_list& features, const double origin[3]);
+    // outlines and centre markers for each kind of degenerate triangle
+    void set_degeneracies(const mesh_data& m, const degeneracy_report& report, const double origin[3]);
     bool empty() const { return tri_.count == 0; }
     void release();
 
@@ -70,12 +75,19 @@ private:
     buffer tri_;   // position + normal per vertex
     buffer wire_;  // GL_LINES positions
     buffer feat_;  // GL_LINES positions
+    buffer degen_lines_[kDegeneracyKinds];    // GL_LINES positions
+    buffer degen_markers_[kDegeneracyKinds];  // GL_POINTS positions
 };
+
+// Highlight colour (RGB, 0-1) for each degeneracy kind.
+const float* degeneracy_color(degeneracy kind);
 
 struct draw_style {
     float color[3] = {0.75f, 0.78f, 0.82f};
     bool wireframe = true;
     bool features = true;
+    bool degeneracies[kDegeneracyKinds] = {};
+    float marker_size = 10.f;  // pixels
 };
 
 class renderer {
@@ -94,11 +106,14 @@ public:
 private:
     void draw_background(int x, int y, int w, int h);
 
-    GLuint surface_prog_ = 0, line_prog_ = 0, bg_prog_ = 0;
+    GLuint surface_prog_ = 0, line_prog_ = 0, bg_prog_ = 0, marker_prog_ = 0;
     GLuint bg_vao_ = 0;
     struct {
         GLint proj, view, color;
     } su_{}, lu_{};
+    struct {
+        GLint proj, view, color, size;
+    } mu_{};
 };
 
 }  // namespace viewer

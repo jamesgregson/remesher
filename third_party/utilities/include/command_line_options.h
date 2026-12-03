@@ -52,7 +52,7 @@ namespace utilities {
 		std::ostream& print( std::ostream& os, const option &opt ){
 			switch( opt.type ){
 			case ARGUMENT_FLAG:
-				return os << (opt.found?"on":"off");
+				return os << ((opt.found || (opt.data && *((bool*)opt.data)))?"on":"off");
 				break;
 			case ARGUMENT_BOOL:
 				return os << (*((bool*)opt.data) ? "true" : "false" );

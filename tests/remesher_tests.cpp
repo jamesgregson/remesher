@@ -12,6 +12,7 @@
 
 #include "mesh.h"
 #include "obj_io.h"
+#include "planar_flip.h"
 #include "remesher.h"
 
 using namespace trimesh;
@@ -268,6 +269,76 @@ void test_obj_io() {
     CHECK(throws<std::runtime_error>([&] { save_obj("/nonexistent/dir/out.obj", precise, ptris); }));
 }
 
+// A thin diamond split along its long diagonal: both triangles have a ~3
+// degree angle. Flipping to the short diagonal raises that to ~6 degrees,
+// but only while the four points are coplanar.
+void test_planar_flip() {
+    std::vector<double> coords = {0, 0, 0, 4, 0, 0, 2, 0.1, 0, 2, -0.1, 0};
+    std::vector<int> tris = {0, 1, 2, 1, 0, 3};
+    CHECK(flip_planar_edges(coords, tris) == 1);
+    CHECK((tris == std::vector<int>{2, 0, 3, 3, 1, 2}));  // orientation kept
+    CHECK(flip_planar_edges(coords, tris) == 0);          // now optimal
+
+    // lift one corner out of the plane: the flip would change the shape
+    coords[11] = 0.05;
+    tris = {0, 1, 2, 1, 0, 3};
+    CHECK(flip_planar_edges(coords, tris) == 0);
+
+    // a cube's face diagonals are already as good as the alternatives,
+    // and its edges are not planar
+    tri_mesh cube = make_cube();
+    const std::vector<int> before = cube.tris;
+    CHECK(flip_planar_edges(cube.coords, cube.tris) == 0);
+    CHECK(cube.tris == before);
+
+    std::vector<int> bad = {0, 1, 7};
+    CHECK(throws<std::invalid_argument>([&] { flip_planar_edges(coords, bad); }));
+
+    // as a remeshing step on a CAD part with slivers on its flat faces
+    tri_mesh in;
+    load_obj(std::string(MESH_DIR) + "/carriage.obj", in.coords, in.tris);
+    remesher_options opts;
+    opts.target_edge_length = 0.05 * 127.0;  // the suite setting
+    opts.feature_angle = 30.0;
+    opts.flip_planar_input = true;  // the defaults, spelled out
+    opts.flip_for_angles = true;
+    const tri_mesh out = run_remesh(in, opts);
+    CHECK(count_degenerate(out) == 0);
+    CHECK(is_closed_manifold(out));
+}
+
+// Number of edges joining two vertices that each have five triangles.
+int count_valence5_pairs(const tri_mesh& m) {
+    std::vector<int> valence(m.coords.size() / 3, 0);
+    for (int v : m.tris)
+        valence[v]++;
+    int pairs = 0;
+    for (size_t i = 0; i < m.tris.size(); i++) {
+        const int a = m.tris[i];
+        const int b = m.tris[i % 3 == 2 ? i - 2 : i + 1];
+        if (a < b && valence[a] == 5 && valence[b] == 5)
+            pairs++;  // each interior edge is seen once with a < b
+    }
+    return pairs;
+}
+
+void test_valence5_collapse() {
+    tri_mesh in;
+    load_obj(std::string(MESH_DIR) + "/bunny.obj", in.coords, in.tris);
+    remesher_options opts;
+    opts.target_edge_length = 3.0;  // about 2% of the bunny's size
+    opts.feature_angle = 180.0;       // smooth: every vertex may take part
+    opts.collapse_valence5_pairs = false;
+    const int before = count_valence5_pairs(run_remesh(in, opts));
+    opts.collapse_valence5_pairs = true;
+    const tri_mesh out = run_remesh(in, opts);
+    const int after = count_valence5_pairs(out);
+    std::cerr << "valence-5 pairs: " << before << " -> " << after << "\n";
+    CHECK(after < before / 4);
+    CHECK(count_degenerate(out) == 0);
+    CHECK(is_closed_manifold(out));
+}
+
 }  // namespace
 
 int main() {
@@ -281,6 +352,8 @@ int main() {
         {"progress_callback", test_progress_callback},
         {"invalid_options", test_invalid_options},
         {"obj_io", test_obj_io},
+        {"planar_flip", test_planar_flip},
+        {"valence5_collapse", test_valence5_collapse},
     };
     for (auto& t : tests) {
         const int before = g_failures;
