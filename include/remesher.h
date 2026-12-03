@@ -24,6 +24,12 @@ struct remesher_options {
     bool refine_features = true;
     bool coarsen_features = true;
 
+    // Closed feature lines of the input with no junction or line end on
+    // them (e.g. the rim of a hole, a closed boundary) are never coarsened
+    // below this many vertices, so small holes stay round. 0 means no
+    // limit; loops that start with fewer vertices are not coarsened.
+    int min_loop_vertices = 8;
+
     // Before remeshing, flip edges between coplanar input triangles where
     // that raises the smallest angle of the pair (see flip_planar_edges()).
     // This removes slivers on flat faces without changing the shape, so
@@ -41,6 +47,31 @@ struct remesher_options {
     // around the merged vertex keeps all its angles at 10 degrees or more.
     // Only ordinary (non-feature) vertices take part.
     bool collapse_valence5_pairs = true;
+
+    // Each iteration, for edges joining an ordinary vertex of valence below
+    // 6 to one above 6, flip whichever neighbouring edge at the high-valence
+    // vertex moves an edge from it to the low-valence one, subject to the
+    // same checks as the valence-5 collapse, choosing the flip that leaves
+    // the largest smallest angle.
+    bool balance_valence = true;
+
+    // Each iteration, remove ordinary (non-feature) vertices of valence 4,
+    // filling the gap with whichever of the two possible pairs of
+    // triangles passes the same checks as the valence-5 collapse and has
+    // the larger smallest angle.
+    bool remove_valence4 = true;
+
+    // Each iteration, remove every ordinary (non-feature) vertex of
+    // valence 3, replacing its three triangles with one.
+    bool remove_valence3 = true;
+
+    // How points are projected back onto the input surface. Tracked: each
+    // vertex remembers the input triangle it lies on, and projection walks
+    // across neighbouring input triangles from there while that gets
+    // strictly closer, so a vertex stays on its own side of a thin wall.
+    // Untracked: the nearest point anywhere within reach, refused if it
+    // lies on surface facing the other way.
+    bool tracked_projection = true;
 
     // Called before each iteration with (iteration, total), 1-based.
     // It may throw to abort remeshing; the exception propagates out of

@@ -36,29 +36,6 @@ mat4 perspective(float fov_y, float aspect, float zn, float zf) {
     return r;
 }
 
-// right-handed look-at with world up (0,1,0); the camera pitch is clamped
-// short of vertical so the basis never degenerates
-mat4 look_at(const float eye[3], const float target[3]) {
-    float z[3] = {eye[0] - target[0], eye[1] - target[1], eye[2] - target[2]};
-    const float zl = std::sqrt(z[0] * z[0] + z[1] * z[1] + z[2] * z[2]);
-    for (float& c : z) c /= zl;
-    float x[3] = {z[2], 0.f, -z[0]};  // up x z
-    const float xl = std::sqrt(x[0] * x[0] + x[2] * x[2]);
-    x[0] /= xl;
-    x[2] /= xl;
-    const float y[3] = {z[1] * x[2] - z[2] * x[1], z[2] * x[0] - z[0] * x[2], z[0] * x[1] - z[1] * x[0]};
-    mat4 r;
-    for (int i = 0; i < 3; i++) {
-        r.m[4 * i + 0] = x[i];
-        r.m[4 * i + 1] = y[i];
-        r.m[4 * i + 2] = z[i];
-    }
-    r.m[12] = -(x[0] * eye[0] + x[1] * eye[1] + x[2] * eye[2]);
-    r.m[13] = -(y[0] * eye[0] + y[1] * eye[1] + y[2] * eye[2]);
-    r.m[14] = -(z[0] * eye[0] + z[1] * eye[1] + z[2] * eye[2]);
-    return r;
-}
-
 // --------------------------------------------------------------------------
 // Shaders
 // --------------------------------------------------------------------------
@@ -217,9 +194,49 @@ std::vector<float> line_vertices(const mesh_data& m, const edge_list& edges, con
 // camera
 // --------------------------------------------------------------------------
 
+namespace {
+
+quat multiply(const quat& a, const quat& b) {
+    return {a.w * b.w - a.x * b.x - a.y * b.y - a.z * b.z, a.w * b.x + a.x * b.w + a.y * b.z - a.z * b.y,
+            a.w * b.y - a.x * b.z + a.y * b.w + a.z * b.x, a.w * b.z + a.x * b.y - a.y * b.x + a.z * b.w};
+}
+
+quat normalized(quat q) {
+    const float l = std::sqrt(q.w * q.w + q.x * q.x + q.y * q.y + q.z * q.z);
+    if (l <= 0.f) return {};
+    return {q.w / l, q.x / l, q.y / l, q.z / l};
+}
+
+quat axis_angle(float ax, float ay, float az, float angle) {
+    const float s = std::sin(angle * 0.5f);
+    return {std::cos(angle * 0.5f), ax * s, ay * s, az * s};
+}
+
+// Point on the arcball's unit sphere under (x, y): the front hemisphere
+// inside the radius, the silhouette circle (z = 0) outside it.
+void sphere_point(float x, float y, float radius, float out[3]) {
+    x /= radius;
+    y /= radius;
+    const float d2 = x * x + y * y;
+    if (d2 <= 1.f) {
+        out[0] = x, out[1] = y, out[2] = std::sqrt(1.f - d2);
+    } else {
+        const float d = std::sqrt(d2);
+        out[0] = x / d, out[1] = y / d, out[2] = 0.f;
+    }
+}
+
+}  // namespace
+
+// a view from 20 degrees above and 40 degrees round from the front
+quat camera::default_rotation() {
+    return multiply(axis_angle(1, 0, 0, 0.35f), axis_angle(0, 1, 0, -0.7f));
+}
+
 void camera::frame(float radius) {
     scene_radius = std::max(radius, 1e-6f);
     target[0] = target[1] = target[2] = 0.f;
+    rot = default_rotation();
     distance = scene_radius / std::sin(kFov * 0.5f) * 1.05f;
 }
 
@@ -229,17 +246,27 @@ float camera::fov_y(float aspect) {
     return aspect >= 1.f ? kFov : 2.f * std::atan(std::tan(kFov * 0.5f) / aspect);
 }
 
-void camera::eye(float out[3]) const {
-    const float cp = std::cos(pitch), sp = std::sin(pitch);
-    const float cy = std::cos(yaw), sy = std::sin(yaw);
-    out[0] = target[0] + distance * cp * sy;
-    out[1] = target[1] + distance * sp;
-    out[2] = target[2] + distance * cp * cy;
+void camera::begin_rotate(float x, float y, float radius) {
+    drag_radius_ = std::max(radius, 1.f);
+    drag_start_rot_ = rot;
+    sphere_point(x, y, drag_radius_, drag_start_);
 }
 
-void camera::orbit(float dx, float dy) {
-    yaw -= dx * 0.008f;
-    pitch = std::clamp(pitch + dy * 0.008f, -1.45f, 1.45f);
+void camera::rotate_to(float x, float y) {
+    float p[3];
+    sphere_point(x, y, drag_radius_, p);
+    const float* p0 = drag_start_;
+    // shortest rotation taking p0 to p1, in camera space, so the grabbed
+    // point follows the cursor
+    const float axis[3] = {p0[1] * p[2] - p0[2] * p[1], p0[2] * p[0] - p0[0] * p[2], p0[0] * p[1] - p0[1] * p[0]};
+    const float s = std::sqrt(axis[0] * axis[0] + axis[1] * axis[1] + axis[2] * axis[2]);
+    const float c = p0[0] * p[0] + p0[1] * p[1] + p0[2] * p[2];
+    if (s <= 1e-7f) {
+        rot = drag_start_rot_;
+        return;
+    }
+    const quat drag = axis_angle(axis[0] / s, axis[1] / s, axis[2] / s, std::atan2(s, c));
+    rot = normalized(multiply(drag, drag_start_rot_));
 }
 
 void camera::pan(float dx, float dy, float viewport_w, float viewport_h) {
@@ -273,10 +300,22 @@ void camera::zoom(float ticks) {
     distance = std::clamp(distance * std::pow(0.88f, ticks), scene_radius * 0.002f, scene_radius * 40.f);
 }
 
+// T(0, 0, -distance) * R(rot) * T(-target)
 mat4 camera::world_view() const {
-    float e[3];
-    eye(e);
-    return look_at(e, target);
+    const quat& q = rot;
+    const float xx = q.x * q.x, yy = q.y * q.y, zz = q.z * q.z;
+    const float xy = q.x * q.y, xz = q.x * q.z, yz = q.y * q.z;
+    const float wx = q.w * q.x, wy = q.w * q.y, wz = q.w * q.z;
+    const float r[3][3] = {{1 - 2 * (yy + zz), 2 * (xy - wz), 2 * (xz + wy)},
+                           {2 * (xy + wz), 1 - 2 * (xx + zz), 2 * (yz - wx)},
+                           {2 * (xz - wy), 2 * (yz + wx), 1 - 2 * (xx + yy)}};  // r[row][col]
+    mat4 m;
+    for (int row = 0; row < 3; row++) {
+        for (int col = 0; col < 3; col++) m.m[col * 4 + row] = r[row][col];
+        m.m[12 + row] = -(r[row][0] * target[0] + r[row][1] * target[1] + r[row][2] * target[2]);
+    }
+    m.m[14] -= distance;
+    return m;
 }
 
 mat4 camera::view() const {
@@ -313,6 +352,10 @@ gpu_mesh& gpu_mesh::operator=(gpu_mesh&& o) noexcept {
             degen_lines_[k] = o.degen_lines_[k];
             degen_markers_[k] = o.degen_markers_[k];
             o.degen_lines_[k] = o.degen_markers_[k] = buffer{};
+        }
+        for (int k = 0; k < 2; k++) {
+            valence_[k] = o.valence_[k];
+            o.valence_[k] = buffer{};
         }
     }
     return *this;
@@ -353,6 +396,7 @@ void gpu_mesh::release() {
         free(degen_lines_[k]);
         free(degen_markers_[k]);
     }
+    for (buffer& b : valence_) free(b);
 }
 
 void gpu_mesh::set_surface(const mesh_data& m, const double origin[3]) {
@@ -402,6 +446,25 @@ void gpu_mesh::set_degeneracies(const mesh_data& m, const degeneracy_report& rep
         upload(degen_lines_[k], lines.data(), lines.size(), components, 1);
         upload(degen_markers_[k], markers.data(), markers.size(), components, 1);
     }
+}
+
+void gpu_mesh::set_valence(const mesh_data& m, const valence_report& report, const double origin[3]) {
+    int components[] = {3};
+    const std::vector<int>* lists[2] = {&report.low, &report.high};
+    for (int k = 0; k < 2; k++) {
+        std::vector<float> points;
+        points.reserve(lists[k]->size() * 3);
+        for (int v : *lists[k]) push_point(points, m, v, origin);
+        upload(valence_[k], points.data(), points.size(), components, 1);
+    }
+}
+
+const float* valence_color(bool high) {
+    static const float colors[2][3] = {
+        {0.30f, 0.90f, 0.40f},  // below 6: green
+        {0.65f, 0.45f, 1.00f},  // above 6: violet
+    };
+    return colors[high ? 1 : 0];
 }
 
 const float* degeneracy_color(degeneracy kind) {
@@ -521,6 +584,18 @@ void renderer::draw(const gpu_mesh& mesh, const camera& cam, int x, int y, int w
             }
         }
         glDepthFunc(GL_LEQUAL);
+
+        // irregular vertices: visible ones only, since a mesh can have
+        // thousands and dimmed hidden ones would bury the view
+        glUniform1f(mu_.size, style.valence_marker_size);
+        const bool show_valence[2] = {style.valence_low, style.valence_high};
+        for (int k = 0; k < 2; k++) {
+            if (!show_valence[k] || !mesh.valence_[k].count) continue;
+            const float* c = valence_color(k == 1);
+            glUniform4f(mu_.color, c[0], c[1], c[2], 1.f);
+            glBindVertexArray(mesh.valence_[k].vao);
+            glDrawArrays(GL_POINTS, 0, mesh.valence_[k].count);
+        }
         glDisable(GL_PROGRAM_POINT_SIZE);
         glDepthMask(GL_TRUE);
     }

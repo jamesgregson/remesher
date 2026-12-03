@@ -70,6 +70,15 @@ struct degeneracy_report {
 // count as caps or needles.
 degeneracy_report find_degeneracies(const mesh_data& m, double thin_angle);
 
+// Interior vertices whose valence (number of edges) is below or above 6,
+// the valence of a vertex in a regular triangle grid. Boundary vertices are
+// left out: their regular valence depends on the boundary's shape.
+struct valence_report {
+    std::vector<int> low, high;  // vertex indices
+};
+
+valence_report find_irregular_vertices(const mesh_data& m);
+
 }  // namespace viewer
 
 #endif

@@ -6,7 +6,9 @@
 namespace trimesh {
 
 // Improves the triangulation of the flat regions of a mesh without changing
-// its shape. Each interior edge whose two triangles are coplanar and form a
+// its shape. Each interior edge whose two triangles are coplanar (the far
+// corner of one within 1e-6 of the quad's size of the other's plane, and,
+// unless one has zero area, meeting within 1 degree) and form a
 // convex quad is flipped to the quad's other diagonal if that raises the
 // smallest angle of the pair. This repeats until no such flip remains, which
 // makes each flat region a Delaunay triangulation of its vertices. It cleans

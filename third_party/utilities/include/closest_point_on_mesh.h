@@ -83,12 +83,15 @@ namespace geom {
             return (cp-cen).length_squared() < ((maxim-minim)/2.0).length_squared();
         }
         
+        // Closest point to p on the mesh, searching triangles within size of
+        // p. Returns p itself (and a zero normal) if no triangle is in range.
         real3 operator()( const real3 &p, const real size, real3 &n ) const {
             std::vector<int> tris;
             real3 minim( p[0]-size, p[1]-size, p[2]-size );
             real3 maxim( p[0]+size, p[1]+size, p[2]+size );
             m_octree.get_items_overlapping_aabb( minim, maxim, tris );
             
+            bool found = false;
             real td, mind = 1e10;
             real3 closest_point, closest_normal, tmp, tnormal;
             for( int i=0; i<tris.size(); i++ ){
@@ -100,8 +103,13 @@ namespace geom {
                     mind = td;
                     closest_point = tmp;
                     closest_normal = tnormal;
+                    found = true;
                 }
                 } catch( const char* ){}
+            }
+            if( !found ){
+                n = real3(0,0,0);
+                return p;
             }
             n = closest_normal;
             return closest_point;

@@ -23,6 +23,12 @@ using vec3d = geom::vec3<double>;
 // tight enough that a flip never visibly changes the surface.
 constexpr double kPlanarTolerance = 1e-6;
 
+// Two triangles that both have area must also meet within this dihedral
+// angle (radians). The distance test alone passes a very thin triangle whose
+// far corner sits just off the shared edge even when it is steeply tilted,
+// e.g. a narrow chamfer strip, and flipping that edge would erase a crease.
+constexpr double kPlanarAngle = 1.0 * 3.14159265358979323846 / 180.0;
+
 // A flip must raise the smallest angle by more than this (radians), so that
 // rounding noise between equally good diagonals (e.g. four points on a
 // circle) cannot make an edge flip back and forth.
@@ -134,6 +140,16 @@ private:
         const double off_plane = std::abs(n.dot((use0 ? pd : pc) - pa));
         if (off_plane > kPlanarTolerance * len)
             return false;
+        // a triangle with zero area has no direction of its own, so only
+        // the distance test applies to it
+        const double zero = 1e-10 * len * len;
+        if (n0.length() > zero && n1.length() > zero) {
+            vec3d u0 = n0, u1 = n1;
+            u0.normalize();
+            u1.normalize();
+            if (u0.dot(u1) < std::cos(kPlanarAngle))
+                return false;
+        }
 
         // Neither triangle may face the other way (a fold), and both new
         // triangles must face the same way as the plane: then (c,d) is an

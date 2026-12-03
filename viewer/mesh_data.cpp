@@ -172,4 +172,21 @@ degeneracy_report find_degeneracies(const mesh_data& m, double thin_angle) {
     return r;
 }
 
+valence_report find_irregular_vertices(const mesh_data& m) {
+    std::vector<int> valence(size_t(m.num_vertices()), 0);
+    std::vector<bool> boundary(size_t(m.num_vertices()), false);
+    for (const edge_info& e : build_edges(m)) {
+        valence[size_t(e.a)]++;
+        valence[size_t(e.b)]++;
+        if (e.count != 2) boundary[size_t(e.a)] = boundary[size_t(e.b)] = true;
+    }
+    valence_report r;
+    for (int v = 0; v < m.num_vertices(); v++) {
+        if (boundary[size_t(v)] || valence[size_t(v)] == 0) continue;  // unused vertices have no valence
+        if (valence[size_t(v)] < 6) r.low.push_back(v);
+        else if (valence[size_t(v)] > 6) r.high.push_back(v);
+    }
+    return r;
+}
+
 }  // namespace viewer

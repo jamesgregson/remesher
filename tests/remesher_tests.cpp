@@ -339,6 +339,117 @@ void test_valence5_collapse() {
     CHECK(is_closed_manifold(out));
 }
 
+// Number of edges joining a vertex of valence below 6 to one above 6.
+int count_mixed_valence_edges(const tri_mesh& m) {
+    std::vector<int> valence(m.coords.size() / 3, 0);
+    for (int v : m.tris)
+        valence[v]++;
+    int edges = 0;
+    for (size_t i = 0; i < m.tris.size(); i++) {
+        const int a = m.tris[i];
+        const int b = m.tris[i % 3 == 2 ? i - 2 : i + 1];
+        if (a < b && std::min(valence[a], valence[b]) < 6 && std::max(valence[a], valence[b]) > 6)
+            edges++;
+    }
+    return edges;
+}
+
+void test_balance_valence() {
+    tri_mesh in;
+    load_obj(std::string(MESH_DIR) + "/gear2.obj", in.coords, in.tris);
+    double lo[3] = {in.coords[0], in.coords[1], in.coords[2]}, hi[3] = {lo[0], lo[1], lo[2]};
+    for (size_t i = 0; i < in.coords.size(); i += 3)
+        for (int k = 0; k < 3; k++) {
+            lo[k] = std::min(lo[k], in.coords[i + k]);
+            hi[k] = std::max(hi[k], in.coords[i + k]);
+        }
+    remesher_options opts;  // run_suite.py's gear2 case
+    opts.target_edge_length = 0.02 * std::max({hi[0] - lo[0], hi[1] - lo[1], hi[2] - lo[2]});
+    opts.feature_angle = 30.0;
+    opts.balance_valence = false;
+    const int before = count_mixed_valence_edges(run_remesh(in, opts));
+    opts.balance_valence = true;
+    const tri_mesh out = run_remesh(in, opts);
+    const int after = count_mixed_valence_edges(out);
+    std::cerr << "edges joining valence < 6 and > 6: " << before << " -> " << after << "\n";
+    CHECK(after < before);
+    CHECK(count_degenerate(out) == 0);
+    CHECK(is_closed_manifold(out));
+}
+
+// On a smooth closed mesh no vertex is on a feature, so every valence-4
+// vertex should go unless both fillings would make a bad triangle.
+void test_remove_valence4() {
+    tri_mesh in;
+    load_obj(std::string(MESH_DIR) + "/bunny.obj", in.coords, in.tris);
+    remesher_options opts;
+    opts.target_edge_length = 3.0;  // about 2% of the bunny's size
+    opts.feature_angle = 180.0;
+    const auto count_valence4 = [](const tri_mesh& m) {
+        std::vector<int> valence(m.coords.size() / 3, 0);
+        for (int v : m.tris)
+            valence[v]++;
+        return int(std::count(valence.begin(), valence.end(), 4));
+    };
+    opts.remove_valence4 = false;
+    const int before = count_valence4(run_remesh(in, opts));
+    opts.remove_valence4 = true;
+    const tri_mesh out = run_remesh(in, opts);
+    const int after = count_valence4(out);
+    std::cerr << "valence-4 vertices: " << before << " -> " << after << "\n";
+    CHECK(before > 0);
+    CHECK(after == 0);
+    CHECK(count_degenerate(out) == 0);
+    CHECK(is_closed_manifold(out));
+}
+
+// A capped cylinder (radius 1, height 2, 32 segments): its two rims are
+// feature loops. At a target edge length of 2 they would shrink to about
+// three vertices; min_loop_vertices keeps at least that many on each.
+void test_min_loop_vertices() {
+    tri_mesh cyl;
+    const int segs = 32;
+    for (int ring = 0; ring < 2; ring++)
+        for (int i = 0; i < segs; i++) {
+            const double a = 2.0 * pi * i / segs;
+            cyl.coords.insert(cyl.coords.end(), {std::cos(a), std::sin(a), ring == 0 ? -1.0 : 1.0});
+        }
+    const int bottom = 2 * segs, top = bottom + 1;
+    cyl.coords.insert(cyl.coords.end(), {0, 0, -1, 0, 0, 1});
+    for (int i = 0; i < segs; i++) {
+        const int j = (i + 1) % segs;
+        cyl.tris.insert(cyl.tris.end(), {i, j, segs + j, i, segs + j, segs + i});  // side
+        cyl.tris.insert(cyl.tris.end(), {bottom, j, i});                          // bottom cap
+        cyl.tris.insert(cyl.tris.end(), {top, segs + i, segs + j});               // top cap
+    }
+    const auto fewest_on_a_rim = [](const tri_mesh& m) {
+        int n[2] = {0, 0};
+        std::vector<bool> used(m.coords.size() / 3, false);
+        for (int v : m.tris)
+            used[size_t(v)] = true;
+        for (size_t v = 0; v < used.size(); v++) {
+            const double x = m.coords[3 * v], y = m.coords[3 * v + 1], z = m.coords[3 * v + 2];
+            if (used[v] && std::abs(std::hypot(x, y) - 1.0) < 1e-6 && std::abs(std::abs(z) - 1.0) < 1e-9)
+                n[z > 0]++;
+        }
+        return std::min(n[0], n[1]);
+    };
+    remesher_options opts;
+    opts.target_edge_length = 2.0;
+    opts.min_loop_vertices = 0;
+    const int unlimited = fewest_on_a_rim(run_remesh(cyl, opts));
+    opts.min_loop_vertices = 8;
+    const tri_mesh out = run_remesh(cyl, opts);
+    const int limited = fewest_on_a_rim(out);
+    std::cerr << "vertices on the smaller rim: " << unlimited << " (no limit), " << limited << " (limit 8)\n";
+    CHECK(unlimited < 8);
+    CHECK(limited >= 8);
+    CHECK(is_closed_manifold(out));
+
+    opts.min_loop_vertices = -1;
+    CHECK(throws<std::invalid_argument>([&] { run_remesh(cyl, opts); }));
+}
+
 }  // namespace
 
 int main() {
@@ -354,6 +465,9 @@ int main() {
         {"obj_io", test_obj_io},
         {"planar_flip", test_planar_flip},
         {"valence5_collapse", test_valence5_collapse},
+        {"balance_valence", test_balance_valence},
+        {"remove_valence4", test_remove_valence4},
+        {"min_loop_vertices", test_min_loop_vertices},
     };
     for (auto& t : tests) {
         const int before = g_failures;

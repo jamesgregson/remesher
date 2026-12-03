@@ -109,11 +109,16 @@ struct params {
     float size = 0.02f;  // target edge length as a fraction of the bounding box
     float feature_angle = 45.f;
     int iterations = 10;
+    int min_loop_vertices = 8;
     bool refine_features = true;
     bool coarsen_features = true;
     bool flip_planar_input = true;
     bool flip_for_angles = true;
     bool collapse_valence5_pairs = true;
+    bool balance_valence = true;
+    bool remove_valence4 = true;
+    bool tracked_projection = true;
+    bool remove_valence3 = true;
 };
 
 struct app_state {
@@ -150,7 +155,9 @@ struct app_state {
     float thin_angle = 1.f;  // degrees; smaller minimum angles count as caps/needles
     bool show_degeneracy[kDegeneracyKinds] = {true, true, true, true};
     degeneracy_report input_degeneracies, output_degeneracies;
-    bool degeneracies_dirty = false;
+    bool degeneracies_dirty = false;  // also covers the valence highlights
+    bool show_valence[2] = {false, false};  // below 6, above 6
+    valence_report input_valence, output_valence;
     int focus_index = -1;  // position in the list stepped through by Previous/Next
 };
 
@@ -197,11 +204,16 @@ trimesh::remesher_options make_options(const app_state& st) {
     o.target_edge_length = st.p.size * st.box.longest_side;
     o.feature_angle = st.p.feature_angle;
     o.iterations = st.p.iterations;
+    o.min_loop_vertices = st.p.min_loop_vertices;
     o.refine_features = st.p.refine_features;
     o.coarsen_features = st.p.coarsen_features;
     o.flip_planar_input = st.p.flip_planar_input;
     o.flip_for_angles = st.p.flip_for_angles;
     o.collapse_valence5_pairs = st.p.collapse_valence5_pairs;
+    o.balance_valence = st.p.balance_valence;
+    o.remove_valence4 = st.p.remove_valence4;
+    o.tracked_projection = st.p.tracked_projection;
+    o.remove_valence3 = st.p.remove_valence3;
     return o;
 }
 
@@ -289,6 +301,11 @@ void refresh_degeneracies(app_state& st) {
     st.output_degeneracies = find_degeneracies(st.output, st.thin_angle);
     if (st.input) st.input_gpu.set_degeneracies(*st.input, st.input_degeneracies, st.box.center);
     if (!st.output.empty()) st.output_gpu.set_degeneracies(st.output, st.output_degeneracies, st.box.center);
+    st.input_valence = st.input ? find_irregular_vertices(*st.input) : valence_report{};
+    st.output_valence = find_irregular_vertices(st.output);
+    if (st.input) st.input_gpu.set_valence(*st.input, st.input_valence, st.box.center);
+    if (!st.output.empty()) st.output_gpu.set_valence(st.output, st.output_valence, st.box.center);
+    st.ui_dirty = true;
     st.ui_dirty = true;
 }
 
@@ -353,7 +370,7 @@ bool write_ppm(const std::string& path, int w, int h) {
 // UI
 // ===========================================================================
 
-// The root widget: owns the 3D view area, handles orbit/pan/zoom, and docks
+// The root widget: owns the 3D view area, handles rotate/pan/zoom, and docks
 // the control panel on the right and the overlays inside the view.
 class viewport : public slikui::Widget {
 public:
@@ -401,6 +418,18 @@ public:
             if (!st || !scene.contains(e.pos) || drag_button_ >= 0) return false;
             drag_button_ = e.button;
             pan_ = e.button == slikui::MouseRight || e.button == slikui::MouseMiddle || e.shift();
+            if (!pan_) {
+                // the arcball fills the pane under the press (the left or
+                // right half in compare mode)
+                slikui::Rect pane = scene;
+                if (st->mode == view_mode::compare) {
+                    pane.w *= 0.5f;
+                    if (e.pos.x >= pane.right()) pane.x += pane.w;
+                }
+                ball_cx_ = pane.x + pane.w * 0.5f;
+                ball_cy_ = pane.y + pane.h * 0.5f;
+                st->cam.begin_rotate(e.pos.x - ball_cx_, ball_cy_ - e.pos.y, 0.5f * std::min(pane.w, pane.h));
+            }
             ctx->capture_mouse(this);
             return true;
         case T::MouseMove:
@@ -409,7 +438,7 @@ public:
                 st->cam.pan(e.delta.x, e.delta.y, st->mode == view_mode::compare ? scene.w * 0.5f : scene.w,
                             scene.h);
             else
-                st->cam.orbit(e.delta.x, e.delta.y);
+                st->cam.rotate_to(e.pos.x - ball_cx_, ball_cy_ - e.pos.y);
             return true;
         case T::MouseRelease:
             if (e.button != drag_button_) return false;
@@ -430,6 +459,7 @@ public:
 private:
     int drag_button_ = -1;
     bool pan_ = false;
+    float ball_cx_ = 0, ball_cy_ = 0;  // arcball centre for the current drag
 };
 
 // A small filled square showing a highlight colour.
@@ -473,6 +503,7 @@ struct ui_refs {
     slikui::Label* degeneracy_counts[kDegeneracyKinds] = {};
     slikui::Row* degeneracy_rows[kDegeneracyKinds] = {};
     slikui::Label* degeneracy_focus = nullptr;
+    slikui::Label* valence_counts[2] = {};
 };
 
 void update_ui(app_state& st, ui_refs& ui) {
@@ -506,6 +537,12 @@ void update_ui(app_state& st, ui_refs& ui) {
             ui.degeneracy_focus->set_text(with_commas(n) + " in the " + which + " mesh");
         else
             ui.degeneracy_focus->set_text(with_commas(st.focus_index + 1) + " of " + with_commas(n) + " (" + which + ")");
+    }
+
+    for (int k = 0; k < 2; k++) {
+        const auto count = [k](const valence_report& r) { return int((k == 0 ? r.low : r.high).size()); };
+        ui.valence_counts[k]->set_text(with_commas(count(st.input_valence)) + "  /  " +
+                                       (have_output ? with_commas(count(st.output_valence)) : std::string("-")));
     }
 
     if (running) {
@@ -701,6 +738,14 @@ int main(int argc, char** argv) {
         st.p.iterations = int(v + 0.5f);
         mark_dirty(st, now);
     }).set_step(1.f);
+    add_param_slider(sec_params, "Min vertices per feature loop", 0.f, 32.f, float(st.p.min_loop_vertices), "%.0f",
+                     [&](float v) {
+                         st.p.min_loop_vertices = int(v + 0.5f);
+                         mark_dirty(st, now);
+                     })
+        .set_step(1.f)
+        .set_tooltip("Closed feature or boundary lines, like the rim of a hole,\n"
+                     "are never coarsened below this many vertices. 0: no limit.");
     sec_params.add<slikui::Checkbox>("Split feature edges", st.p.refine_features).on_change([&](bool v) {
         st.p.refine_features = v;
         mark_dirty(st, now);
@@ -733,6 +778,37 @@ int main(int argc, char** argv) {
         .set_tooltip("Each iteration, collapse edges joining two valence-5\n"
                      "vertices into one valence-6 vertex, unless a triangle\n"
                      "would invert or get an angle under 10 degrees.");
+    sec_params.add<slikui::Checkbox>("Balance valence", st.p.balance_valence)
+        .on_change([&](bool v) {
+            st.p.balance_valence = v;
+            mark_dirty(st, now);
+        })
+        .set_tooltip("Each iteration, where a vertex with fewer than 6 edges\n"
+                     "meets one with more, flip an edge to move one across,\n"
+                     "keeping every angle at 10 degrees or more.");
+    sec_params.add<slikui::Checkbox>("Remove valence-3 vertices", st.p.remove_valence3)
+        .on_change([&](bool v) {
+            st.p.remove_valence3 = v;
+            mark_dirty(st, now);
+        })
+        .set_tooltip("Each iteration, remove every vertex with 3 edges that is\n"
+                     "not on a feature, replacing its three triangles with one.");
+    sec_params.add<slikui::Checkbox>("Remove valence-4 vertices", st.p.remove_valence4)
+        .on_change([&](bool v) {
+            st.p.remove_valence4 = v;
+            mark_dirty(st, now);
+        })
+        .set_tooltip("Each iteration, remove vertices with 4 edges that are\n"
+                     "not on a feature, if the gap can be filled with two\n"
+                     "triangles whose angles are all 10 degrees or more.");
+    sec_params.add<slikui::Checkbox>("Walk input surface", st.p.tracked_projection)
+        .on_change([&](bool v) {
+            st.p.tracked_projection = v;
+            mark_dirty(st, now);
+        })
+        .set_tooltip("Project vertices by walking the input surface from the\n"
+                     "triangle each one is on, instead of taking the nearest\n"
+                     "point anywhere. Keeps vertices on their own side of thin walls.");
     auto& run_row = sec_params.add<slikui::Row>();
     run_row.set_gap(8);
     run_row.add<slikui::Checkbox>("Update automatically", st.auto_remesh).on_change([&](bool v) {
@@ -809,6 +885,35 @@ int main(int argc, char** argv) {
     ui.degeneracy_focus = &sec_degen.add<slikui::Label>("");
     ui.degeneracy_focus->set_color(ctx.theme().text_dim);
 
+    // Valence
+    auto& sec_valence = acc.add_section("Irregular vertices", true);
+    sec_valence.set_gap(8);
+    auto& valence_head = sec_valence.add<slikui::Row>();
+    valence_head.add<slikui::Spacer>();
+    valence_head.add<slikui::Label>("input  /  remeshed").set_color(ctx.theme().text_dim);
+    const char* const valence_names[2] = {"Valence below 6", "Valence above 6"};
+    const char* const valence_tips[2] = {
+        "Interior vertices with fewer than 6 edges. In a regular\n"
+        "triangle grid every vertex has 6; fewer means the\n"
+        "triangles around it are stretched open.",
+        "Interior vertices with more than 6 edges. In a regular\n"
+        "triangle grid every vertex has 6; more means the\n"
+        "triangles around it are squeezed together."};
+    for (int k = 0; k < 2; k++) {
+        auto& row = sec_valence.add<slikui::Row>();
+        row.set_gap(8);
+        row.add<color_chip>(valence_color(k == 1));
+        row.add<slikui::Checkbox>(valence_names[k], st.show_valence[k]).on_change([&st, k](bool v) {
+            st.show_valence[k] = v;
+        });
+        row.add<slikui::Spacer>();
+        ui.valence_counts[k] = &row.add<slikui::Label>("");
+        // the tip shows wherever the pointer is on the row
+        row.set_tooltip(valence_tips[k]);
+        for (auto& child : row.children) child->set_tooltip(valence_tips[k]);
+    }
+    sec_valence.add<slikui::Label>("Boundary vertices are not counted.").set_color(ctx.theme().text_dim);
+
     // Quality
     auto& sec_quality = acc.add_section("Quality", true);
     sec_quality.set_gap(8);
@@ -844,7 +949,7 @@ int main(int argc, char** argv) {
     // ----- overlays inside the 3D view -----
     root.caption_left = &add_overlay(root, "", &ui.caption_left);
     root.caption_right = &add_overlay(root, "", &ui.caption_right);
-    root.hint = &add_overlay(root, "drag: orbit  |  right-drag or shift-drag: pan  |  scroll: zoom", nullptr);
+    root.hint = &add_overlay(root, "drag: rotate  |  right-drag or shift-drag: pan  |  scroll: zoom", nullptr);
 
     // Ctrl+R / Cmd+R remeshes now
     for (unsigned mod : {unsigned(slikui::ModCtrl), unsigned(slikui::ModSuper)}) {
@@ -900,6 +1005,9 @@ int main(int argc, char** argv) {
             s->features = st.show_features;
             for (int k = 0; k < kDegeneracyKinds; k++) s->degeneracies[k] = st.show_degeneracy[k];
             s->marker_size = 10.f * scale;
+            s->valence_low = st.show_valence[0];
+            s->valence_high = st.show_valence[1];
+            s->valence_marker_size = 7.f * scale;
         }
         switch (st.mode) {
         case view_mode::input: gfx.draw(st.input_gpu, st.cam, sx, sy, sw, sh, in_style); break;
