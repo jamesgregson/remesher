@@ -1,0 +1,66 @@
+#include <algorithm>
+#include <exception>
+#include <fstream>  // needed by command_line_options.h, which does not include it
+#include <iostream>
+#include <string>
+#include <vector>
+
+#include <command_line_options.h>
+
+#include "obj_io.h"
+#include "remesher.h"
+
+namespace {
+
+// Length of the longest side of the axis-aligned bounding box of coords.
+double bounding_box_size(const std::vector<double>& coords) {
+    double lo[3] = {coords[0], coords[1], coords[2]};
+    double hi[3] = {coords[0], coords[1], coords[2]};
+    for (size_t i = 0; i + 2 < coords.size(); i += 3) {
+        for (int k = 0; k < 3; k++) {
+            lo[k] = std::min(lo[k], coords[i + k]);
+            hi[k] = std::max(hi[k], coords[i + k]);
+        }
+    }
+    return std::max(hi[0] - lo[0], std::max(hi[1] - lo[1], hi[2] - lo[2]));
+}
+
+}  // namespace
+
+int main(int argc, const char** argv) {
+    // the option parser writes strings into fixed-size buffers
+    char input_arg[4096] = {0};
+    char output_arg[4096] = {0};
+    double relative_size = 0.02;
+    trimesh::remesher_options opts;
+
+    utilities::command_line_options clopts;
+    clopts.add_required_parameter("-input",  ARGUMENT_STRING, input_arg,  1, "input file in .obj format");
+    clopts.add_required_parameter("-output", ARGUMENT_STRING, output_arg, 1, "output file in .obj format");
+    clopts.add_optional_parameter("-size",   ARGUMENT_DOUBLE, &relative_size,      1, "edge length as fraction of bounding box longest side");
+    clopts.add_optional_parameter("-feat",   ARGUMENT_DOUBLE, &opts.feature_angle, 1, "feature threshold, degrees");
+    clopts.add_optional_parameter("-iters",  ARGUMENT_INT,    &opts.iterations,    1, "number of remeshing iterations to perform");
+    if (!clopts.parse(argc, argv))
+        return 1;
+
+    const std::string input_file = input_arg;
+    const std::string output_file = output_arg;
+
+    try {
+        std::vector<double> coords, out_coords;
+        std::vector<int> tris, out_tris;
+        trimesh::load_obj(input_file, coords, tris);
+
+        opts.target_edge_length = relative_size * bounding_box_size(coords);
+        opts.progress = [](int i, int n) {
+            std::cout << "iteration [" << i << "/" << n << "]" << std::endl;
+        };
+        trimesh::remesh(opts, coords, tris, out_coords, out_tris);
+
+        trimesh::save_obj(output_file, out_coords, out_tris);
+    } catch (const std::exception& e) {
+        std::cerr << "error: " << e.what() << std::endl;
+        return 2;
+    }
+    return 0;
+}

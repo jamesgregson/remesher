@@ -1,37 +1,85 @@
-import os, sys
+#!/usr/bin/env python3
+"""Remesh the sample meshes in meshes/ into output/.
 
-def remesh( obj, size, feat, iters=10 ):
-    # create the output path
-    if not os.path.exists('output'):
-        os.mkdir('output')
-    # generate the remesher command line
-    cmd = 'bin/remesher -input meshes/%s.obj -output output/%s_remesh.obj -size %f -feat %f -iters %d' % (obj,obj,size,feat,iters)
-    print cmd
-    os.system(cmd)
+Usage:
+    python3 run_suite.py              # run every case
+    python3 run_suite.py bunny gear2  # run only the named cases
+    python3 run_suite.py --list       # list the available cases
+"""
 
-#remesh( 'u_joint_link',            0.02,  80.0, 20 )
-#remesh( 'axis_end',                0.02,  30.0, 20 )
-#remesh( 'bunny',                   0.01, 180.0, 20 )
-#remesh('phone_mount',              0.02,  30.0, 40 )
-#remesh( 'lever_arm',               0.01,  30.0, 20 )
-#remesh( 'delta_arm_end_effector',  0.02,  30.0, 20 )
-#remesh( 'chain_fixed',             0.03,  30.0, 20 )
-#remesh('anti_backlash_nut',        0.02,  30.0, 20 )
-#remesh( 'cap_thing',               0.02,  30.0, 20 )
-remesh( 'delta_arm2',              0.015,  30.0, 20 )
+import argparse
+import subprocess
+import sys
+from pathlib import Path
 
-sys.exit()
+ROOT = Path(__file__).resolve().parent
+REMESHER = ROOT / "bin" / "remesher"
+MESH_DIR = ROOT / "meshes"
+OUTPUT_DIR = ROOT / "output"
 
-#remesh( 'axis_end',                0.01,  30.0, 5 )
-#remesh( 'bearing_plate_608',       0.05,  30.0 )
-#remesh( 'carriage',                0.05,  30.0 )
-#remesh( 'delta_arm_base',          0.05,  30.0 )
-#remesh( 'gear2',                   0.02,  30.0 )
-#remesh('phone_mount',              0.01,  30.0 )
-sys.exit()
-remesh( 'shaft_support_8mm',       0.05,  30.0 )
-remesh( 'u_joint_link',            0.05,  30.0 )
-remesh( 'delta_robot_linear_axis', 0.05,  30.0 )
+# name: (edge length as a fraction of the bounding box, feature angle in degrees, iterations)
+CASES = {
+    "9x1_ratio_plate":         (0.03,  30.0, 10),
+    "anti_backlash_nut":       (0.02,  30.0, 20),
+    "axis_end":                (0.02,  30.0, 20),
+    "bearing_plate_608":       (0.05,  30.0, 10),
+    "bunny":                   (0.01, 180.0, 20),
+    "cap_thing":               (0.02,  30.0, 20),
+    "carriage":                (0.05,  30.0, 10),
+    "chain_fixed":             (0.03,  30.0, 20),
+    "core_xy_axis_end":        (0.02,  45.0, 10),
+    "cruel":                   (0.02,  45.0, 10),
+    "delta_arm2":              (0.015, 30.0, 20),
+    "delta_arm_base":          (0.05,  30.0, 10),
+    "delta_arm_end_effector":  (0.02,  30.0, 20),
+    "delta_robot_linear_axis": (0.05,  30.0, 10),
+    "gear2":                   (0.02,  30.0, 10),
+    "harddrive":               (0.02,  45.0, 10),
+    "hub":                     (0.02,  45.0, 10),
+    "lever_arm":               (0.01,  30.0, 20),
+    "phone_mount":             (0.02,  30.0, 40),
+    "shaft_support_8mm":       (0.05,  30.0, 10),
+    "u_joint_link":            (0.02,  80.0, 20),
+    "webcam_housing":          (0.02,  45.0, 10),
+}
 
-remesh('9x1_ratio_plate',          0.03,  30.0 )
 
+def remesh(name, size, feat, iters):
+    cmd = [
+        str(REMESHER),
+        "-input", str(MESH_DIR / f"{name}.obj"),
+        "-output", str(OUTPUT_DIR / f"{name}_remesh.obj"),
+        "-size", str(size),
+        "-feat", str(feat),
+        "-iters", str(iters),
+    ]
+    print(" ".join(cmd), flush=True)
+    return subprocess.run(cmd).returncode == 0
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("cases", nargs="*", help="cases to run (default: all)")
+    parser.add_argument("--list", action="store_true", help="list the available cases and exit")
+    args = parser.parse_args()
+
+    if args.list:
+        print("\n".join(CASES))
+        return 0
+
+    unknown = [c for c in args.cases if c not in CASES]
+    if unknown:
+        parser.error(f"unknown case(s): {', '.join(unknown)} (see --list)")
+    if not REMESHER.exists():
+        parser.error(f"{REMESHER} not found; build the project first")
+
+    OUTPUT_DIR.mkdir(exist_ok=True)
+    failed = [name for name in (args.cases or CASES) if not remesh(name, *CASES[name])]
+    if failed:
+        print(f"failed: {', '.join(failed)}", file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
