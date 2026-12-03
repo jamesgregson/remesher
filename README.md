@@ -57,6 +57,19 @@ Input must be a triangle mesh in OBJ format. Edges whose dihedral angle exceeds 
 <path>/remesher$ python3 run_suite.py bunny gear2  # selected meshes
 ```
 
+## Interactive viewer
+
+`remesher_viewer` loads a mesh, lets you adjust the remeshing parameters, and shows the result next to the input as you change them. It also shows feature edges and quality statistics (edge length spread and a histogram of triangle angles) for both meshes. Remeshing runs in the background, so the window stays responsive.
+
+```
+<path>/remesher$ ./bin/remesher_viewer                       # opens meshes/bunny.obj
+<path>/remesher$ ./bin/remesher_viewer meshes/gear2.obj --up z
+```
+
+Controls: drag to orbit, right-drag or shift-drag to pan, scroll to zoom, Ctrl/Cmd+R to remesh. Use "Save remeshed mesh..." to write the result as OBJ.
+
+The viewer is built with [slikui](https://github.com/jamesgregson/slikui) (vendored in `third_party/slikui/`) and needs GLFW and OpenGL 3.3 (macOS or Linux). If GLFW isn't found, CMake skips the viewer and builds everything else. Install it with `brew install glfw` (macOS) or `apt install libglfw3-dev` (Debian/Ubuntu).
+
 ## Using the library
 
 ```cpp
@@ -80,9 +93,10 @@ trimesh::remesh(opts, coords, tris, out_coords, out_tris);
 |---|---|
 | `include/` | public headers: `remesher.h` (API), `mesh.h` (mesh data structure), `obj_io.h` |
 | `src/` | library sources and the command line tool (`main.cpp`) |
+| `viewer/` | the interactive viewer (`remesher_viewer`) |
 | `tests/` | unit tests, run via CTest |
 | `meshes/` | sample input models |
-| `third_party/utilities/` | vendored helper headers |
+| `third_party/` | vendored dependencies: `utilities` helper headers, `slikui` UI library |
 
 ## Example outputs
 

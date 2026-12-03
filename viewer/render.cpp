@@ -1,0 +1,424 @@
+#include "render.h"
+
+#include <algorithm>
+#include <cmath>
+#include <cstdio>
+#include <vector>
+
+namespace viewer {
+
+namespace {
+
+// --------------------------------------------------------------------------
+// Matrix helpers
+// --------------------------------------------------------------------------
+
+mat4 multiply(const mat4& a, const mat4& b) {
+    mat4 r;
+    for (int c = 0; c < 4; c++)
+        for (int row = 0; row < 4; row++) {
+            float s = 0;
+            for (int k = 0; k < 4; k++) s += a.m[k * 4 + row] * b.m[c * 4 + k];
+            r.m[c * 4 + row] = s;
+        }
+    return r;
+}
+
+mat4 perspective(float fov_y, float aspect, float zn, float zf) {
+    const float f = 1.f / std::tan(fov_y * 0.5f);
+    mat4 r;
+    std::fill(r.m, r.m + 16, 0.f);
+    r.m[0] = f / aspect;
+    r.m[5] = f;
+    r.m[10] = (zf + zn) / (zn - zf);
+    r.m[11] = -1.f;
+    r.m[14] = 2.f * zf * zn / (zn - zf);
+    return r;
+}
+
+// right-handed look-at with world up (0,1,0); the camera pitch is clamped
+// short of vertical so the basis never degenerates
+mat4 look_at(const float eye[3], const float target[3]) {
+    float z[3] = {eye[0] - target[0], eye[1] - target[1], eye[2] - target[2]};
+    const float zl = std::sqrt(z[0] * z[0] + z[1] * z[1] + z[2] * z[2]);
+    for (float& c : z) c /= zl;
+    float x[3] = {z[2], 0.f, -z[0]};  // up x z
+    const float xl = std::sqrt(x[0] * x[0] + x[2] * x[2]);
+    x[0] /= xl;
+    x[2] /= xl;
+    const float y[3] = {z[1] * x[2] - z[2] * x[1], z[2] * x[0] - z[0] * x[2], z[0] * x[1] - z[1] * x[0]};
+    mat4 r;
+    for (int i = 0; i < 3; i++) {
+        r.m[4 * i + 0] = x[i];
+        r.m[4 * i + 1] = y[i];
+        r.m[4 * i + 2] = z[i];
+    }
+    r.m[12] = -(x[0] * eye[0] + x[1] * eye[1] + x[2] * eye[2]);
+    r.m[13] = -(y[0] * eye[0] + y[1] * eye[1] + y[2] * eye[2]);
+    r.m[14] = -(z[0] * eye[0] + z[1] * eye[1] + z[2] * eye[2]);
+    return r;
+}
+
+// --------------------------------------------------------------------------
+// Shaders
+// --------------------------------------------------------------------------
+
+const char* kSurfaceVs = R"(
+#version 330 core
+layout(location=0) in vec3 a_pos;
+layout(location=1) in vec3 a_normal;
+uniform mat4 u_proj, u_view;
+out vec3 v_normal;
+out vec3 v_pos;
+void main() {
+    vec4 p = u_view * vec4(a_pos, 1.0);
+    v_pos = p.xyz;
+    v_normal = mat3(u_view) * a_normal;
+    gl_Position = u_proj * p;
+}
+)";
+
+// Two lights fixed to the camera. Back faces are tinted red so holes and
+// inverted triangles stand out.
+const char* kSurfaceFs = R"(
+#version 330 core
+in vec3 v_normal;
+in vec3 v_pos;
+uniform vec4 u_color;
+out vec4 frag;
+void main() {
+    vec3 N = normalize(v_normal);
+    vec3 base = u_color.rgb;
+    if (!gl_FrontFacing) { N = -N; base = vec3(0.70, 0.22, 0.20); }
+    vec3 V = normalize(-v_pos);
+    vec3 key = normalize(vec3(-0.45, 0.65, 0.65));
+    vec3 fill = normalize(vec3(0.6, -0.25, 0.5));
+    float diffuse = 0.78 * max(dot(N, key), 0.0) + 0.28 * max(dot(N, fill), 0.0);
+    float spec = pow(max(dot(N, normalize(key + V)), 0.0), 40.0) * 0.18;
+    frag = vec4(base * (0.20 + diffuse) + vec3(spec), 1.0);
+}
+)";
+
+const char* kLineVs = R"(
+#version 330 core
+layout(location=0) in vec3 a_pos;
+uniform mat4 u_proj, u_view;
+void main() { gl_Position = u_proj * u_view * vec4(a_pos, 1.0); }
+)";
+
+const char* kLineFs = R"(
+#version 330 core
+uniform vec4 u_color;
+out vec4 frag;
+void main() { frag = u_color; }
+)";
+
+// vertical gradient from a single fullscreen triangle
+const char* kBackgroundVs = R"(
+#version 330 core
+out float v_t;
+void main() {
+    vec2 p = vec2(float((gl_VertexID << 1) & 2), float(gl_VertexID & 2));
+    v_t = p.y;
+    gl_Position = vec4(p * 2.0 - 1.0, 0.0, 1.0);
+}
+)";
+
+const char* kBackgroundFs = R"(
+#version 330 core
+in float v_t;
+out vec4 frag;
+void main() {
+    vec3 bottom = vec3(0.075, 0.082, 0.098);
+    vec3 top = vec3(0.20, 0.22, 0.26);
+    frag = vec4(mix(bottom, top, clamp(v_t, 0.0, 1.0)), 1.0);
+}
+)";
+
+GLuint compile(GLenum type, const char* src) {
+    GLuint s = glCreateShader(type);
+    glShaderSource(s, 1, &src, nullptr);
+    glCompileShader(s);
+    GLint ok = GL_FALSE;
+    glGetShaderiv(s, GL_COMPILE_STATUS, &ok);
+    if (!ok) {
+        char log[1024];
+        glGetShaderInfoLog(s, sizeof log, nullptr, log);
+        std::fprintf(stderr, "shader error: %s\n", log);
+        glDeleteShader(s);
+        return 0;
+    }
+    return s;
+}
+
+GLuint build_program(const char* vs_src, const char* fs_src) {
+    const GLuint vs = compile(GL_VERTEX_SHADER, vs_src);
+    const GLuint fs = compile(GL_FRAGMENT_SHADER, fs_src);
+    if (!vs || !fs) return 0;
+    const GLuint p = glCreateProgram();
+    glAttachShader(p, vs);
+    glAttachShader(p, fs);
+    glLinkProgram(p);
+    glDeleteShader(vs);
+    glDeleteShader(fs);
+    GLint ok = GL_FALSE;
+    glGetProgramiv(p, GL_LINK_STATUS, &ok);
+    if (!ok) {
+        char log[1024];
+        glGetProgramInfoLog(p, sizeof log, nullptr, log);
+        std::fprintf(stderr, "program error: %s\n", log);
+        glDeleteProgram(p);
+        return 0;
+    }
+    return p;
+}
+
+void push_point(std::vector<float>& out, const mesh_data& m, int v, const double origin[3]) {
+    for (int k = 0; k < 3; k++) out.push_back(float(m.coords[3 * v + k] - origin[k]));
+}
+
+std::vector<float> line_vertices(const mesh_data& m, const edge_list& edges, const double origin[3]) {
+    std::vector<float> v;
+    v.reserve(edges.size() * 6);
+    for (auto& e : edges) {
+        push_point(v, m, e.first, origin);
+        push_point(v, m, e.second, origin);
+    }
+    return v;
+}
+
+}  // namespace
+
+// --------------------------------------------------------------------------
+// camera
+// --------------------------------------------------------------------------
+
+void camera::frame(float radius) {
+    scene_radius = std::max(radius, 1e-6f);
+    target[0] = target[1] = target[2] = 0.f;
+    distance = scene_radius / std::sin(kFov * 0.5f) * 1.05f;
+}
+
+// widen the vertical field of view in tall viewports so kFov always
+// covers the narrower side
+float camera::fov_y(float aspect) {
+    return aspect >= 1.f ? kFov : 2.f * std::atan(std::tan(kFov * 0.5f) / aspect);
+}
+
+void camera::eye(float out[3]) const {
+    const float cp = std::cos(pitch), sp = std::sin(pitch);
+    const float cy = std::cos(yaw), sy = std::sin(yaw);
+    out[0] = target[0] + distance * cp * sy;
+    out[1] = target[1] + distance * sp;
+    out[2] = target[2] + distance * cp * cy;
+}
+
+void camera::orbit(float dx, float dy) {
+    yaw -= dx * 0.008f;
+    pitch = std::clamp(pitch + dy * 0.008f, -1.45f, 1.45f);
+}
+
+void camera::pan(float dx, float dy, float viewport_w, float viewport_h) {
+    const mat4 v = world_view();
+    // rows of the view rotation are the camera's right and up axes
+    const float right[3] = {v.m[0], v.m[4], v.m[8]};
+    const float up[3] = {v.m[1], v.m[5], v.m[9]};
+    const float h = std::max(viewport_h, 1.f);
+    const float scale = 2.f * distance * std::tan(fov_y(viewport_w / h) * 0.5f) / h;
+    for (int k = 0; k < 3; k++) target[k] += (-dx * right[k] + dy * up[k]) * scale;
+}
+
+void camera::zoom(float ticks) {
+    distance = std::clamp(distance * std::pow(0.88f, ticks), scene_radius * 0.05f, scene_radius * 40.f);
+}
+
+mat4 camera::world_view() const {
+    float e[3];
+    eye(e);
+    return look_at(e, target);
+}
+
+mat4 camera::view() const {
+    // rotation taking the model's up axis to world +Y (column-major)
+    mat4 r;
+    if (up_axis == 2) {  // (x, y, z) -> (x, z, -y)
+        r.m[5] = 0.f, r.m[6] = -1.f;
+        r.m[9] = 1.f, r.m[10] = 0.f;
+    } else if (up_axis == 0) {  // (x, y, z) -> (-y, x, z)
+        r.m[0] = 0.f, r.m[1] = 1.f;
+        r.m[4] = -1.f, r.m[5] = 0.f;
+    }
+    return multiply(world_view(), r);
+}
+
+mat4 camera::projection(float aspect) const {
+    const float zn = std::max(distance - 2.f * scene_radius, distance * 0.01f);
+    const float zf = distance + 2.f * scene_radius;
+    return perspective(fov_y(aspect), aspect, zn, zf);
+}
+
+// --------------------------------------------------------------------------
+// gpu_mesh
+// --------------------------------------------------------------------------
+
+gpu_mesh& gpu_mesh::operator=(gpu_mesh&& o) noexcept {
+    if (this != &o) {
+        release();
+        tri_ = o.tri_;
+        wire_ = o.wire_;
+        feat_ = o.feat_;
+        o.tri_ = o.wire_ = o.feat_ = buffer{};
+    }
+    return *this;
+}
+
+void gpu_mesh::upload(buffer& b, const float* data, size_t floats, int components[], int attribs) {
+    free(b);
+    int stride = 0;
+    for (int i = 0; i < attribs; i++) stride += components[i];
+    if (floats == 0) return;
+    glGenVertexArrays(1, &b.vao);
+    glBindVertexArray(b.vao);
+    glGenBuffers(1, &b.vbo);
+    glBindBuffer(GL_ARRAY_BUFFER, b.vbo);
+    glBufferData(GL_ARRAY_BUFFER, GLsizeiptr(floats * sizeof(float)), data, GL_STATIC_DRAW);
+    size_t offset = 0;
+    for (int i = 0; i < attribs; i++) {
+        glEnableVertexAttribArray(GLuint(i));
+        glVertexAttribPointer(GLuint(i), components[i], GL_FLOAT, GL_FALSE, GLsizei(stride * sizeof(float)),
+                              reinterpret_cast<const void*>(offset * sizeof(float)));
+        offset += size_t(components[i]);
+    }
+    glBindVertexArray(0);
+    b.count = int(floats / size_t(stride));
+}
+
+void gpu_mesh::free(buffer& b) {
+    if (b.vbo) glDeleteBuffers(1, &b.vbo);
+    if (b.vao) glDeleteVertexArrays(1, &b.vao);
+    b = buffer{};
+}
+
+void gpu_mesh::release() {
+    free(tri_);
+    free(wire_);
+    free(feat_);
+}
+
+void gpu_mesh::set_surface(const mesh_data& m, const double origin[3]) {
+    // three unshared vertices per triangle so each face gets its own normal
+    std::vector<float> v;
+    v.reserve(m.tris.size() * 6);
+    for (int t = 0; t < m.num_triangles(); t++) {
+        double p[3][3];
+        for (int c = 0; c < 3; c++)
+            for (int k = 0; k < 3; k++) p[c][k] = m.coords[3 * m.tris[3 * t + c] + k] - origin[k];
+        const double e1[3] = {p[1][0] - p[0][0], p[1][1] - p[0][1], p[1][2] - p[0][2]};
+        const double e2[3] = {p[2][0] - p[0][0], p[2][1] - p[0][1], p[2][2] - p[0][2]};
+        double n[3] = {e1[1] * e2[2] - e1[2] * e2[1], e1[2] * e2[0] - e1[0] * e2[2], e1[0] * e2[1] - e1[1] * e2[0]};
+        const double l = std::sqrt(n[0] * n[0] + n[1] * n[1] + n[2] * n[2]);
+        if (l > 0)
+            for (double& c : n) c /= l;
+        for (int c = 0; c < 3; c++)
+            v.insert(v.end(), {float(p[c][0]), float(p[c][1]), float(p[c][2]), float(n[0]), float(n[1]), float(n[2])});
+    }
+    int tri_components[] = {3, 3};
+    upload(tri_, v.data(), v.size(), tri_components, 2);
+
+    const std::vector<float> w = line_vertices(m, unique_edges(m), origin);
+    int line_components[] = {3};
+    upload(wire_, w.data(), w.size(), line_components, 1);
+}
+
+void gpu_mesh::set_features(const mesh_data& m, const edge_list& features, const double origin[3]) {
+    const std::vector<float> f = line_vertices(m, features, origin);
+    int line_components[] = {3};
+    upload(feat_, f.data(), f.size(), line_components, 1);
+}
+
+// --------------------------------------------------------------------------
+// renderer
+// --------------------------------------------------------------------------
+
+renderer::~renderer() {
+    if (surface_prog_) glDeleteProgram(surface_prog_);
+    if (line_prog_) glDeleteProgram(line_prog_);
+    if (bg_prog_) glDeleteProgram(bg_prog_);
+    if (bg_vao_) glDeleteVertexArrays(1, &bg_vao_);
+}
+
+bool renderer::init() {
+    surface_prog_ = build_program(kSurfaceVs, kSurfaceFs);
+    line_prog_ = build_program(kLineVs, kLineFs);
+    bg_prog_ = build_program(kBackgroundVs, kBackgroundFs);
+    if (!surface_prog_ || !line_prog_ || !bg_prog_) return false;
+    su_ = {glGetUniformLocation(surface_prog_, "u_proj"), glGetUniformLocation(surface_prog_, "u_view"),
+           glGetUniformLocation(surface_prog_, "u_color")};
+    lu_ = {glGetUniformLocation(line_prog_, "u_proj"), glGetUniformLocation(line_prog_, "u_view"),
+           glGetUniformLocation(line_prog_, "u_color")};
+    glGenVertexArrays(1, &bg_vao_);  // empty: the background reads only gl_VertexID
+    return true;
+}
+
+void renderer::draw_background(int x, int y, int w, int h) {
+    glViewport(x, y, w, h);
+    glDisable(GL_DEPTH_TEST);
+    glUseProgram(bg_prog_);
+    glBindVertexArray(bg_vao_);
+    glDrawArrays(GL_TRIANGLES, 0, 3);
+}
+
+void renderer::draw(const gpu_mesh& mesh, const camera& cam, int x, int y, int w, int h, const draw_style& style) {
+    if (w <= 0 || h <= 0) return;
+    glEnable(GL_SCISSOR_TEST);
+    glScissor(x, y, w, h);
+    glDisable(GL_BLEND);
+    glDisable(GL_CULL_FACE);
+    draw_background(x, y, w, h);
+
+    glDepthMask(GL_TRUE);
+    glClear(GL_DEPTH_BUFFER_BIT);  // scissored: only this rectangle
+
+    if (!mesh.empty()) {
+        const mat4 proj = cam.projection(float(w) / float(h));
+        const mat4 view = cam.view();
+
+        // surface, pushed back slightly so its edges draw on top of it
+        glEnable(GL_DEPTH_TEST);
+        glDepthFunc(GL_LEQUAL);
+        glEnable(GL_POLYGON_OFFSET_FILL);
+        glPolygonOffset(1.f, 1.f);
+        glUseProgram(surface_prog_);
+        glUniformMatrix4fv(su_.proj, 1, GL_FALSE, proj.m);
+        glUniformMatrix4fv(su_.view, 1, GL_FALSE, view.m);
+        glUniform4f(su_.color, style.color[0], style.color[1], style.color[2], 1.f);
+        glBindVertexArray(mesh.tri_.vao);
+        glDrawArrays(GL_TRIANGLES, 0, mesh.tri_.count);
+        glDisable(GL_POLYGON_OFFSET_FILL);
+
+        glUseProgram(line_prog_);
+        glUniformMatrix4fv(lu_.proj, 1, GL_FALSE, proj.m);
+        glUniformMatrix4fv(lu_.view, 1, GL_FALSE, view.m);
+        glEnable(GL_BLEND);
+        glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+        glDepthMask(GL_FALSE);
+        if (style.wireframe && mesh.wire_.count) {
+            glUniform4f(lu_.color, 0.06f, 0.07f, 0.09f, 0.55f);
+            glBindVertexArray(mesh.wire_.vao);
+            glDrawArrays(GL_LINES, 0, mesh.wire_.count);
+        }
+        if (style.features && mesh.feat_.count) {
+            glUniform4f(lu_.color, 1.0f, 0.58f, 0.12f, 1.f);
+            glBindVertexArray(mesh.feat_.vao);
+            glDrawArrays(GL_LINES, 0, mesh.feat_.count);
+        }
+        glDepthMask(GL_TRUE);
+    }
+
+    glBindVertexArray(0);
+    glDisable(GL_DEPTH_TEST);
+    glDisable(GL_BLEND);
+    glDisable(GL_SCISSOR_TEST);
+}
+
+}  // namespace viewer

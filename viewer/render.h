@@ -1,0 +1,106 @@
+// OpenGL 3.3 rendering for the viewer: an orbit camera, and flat-shaded
+// meshes with optional wireframe and feature-edge overlays.
+#ifndef VIEWER_RENDER_H
+#define VIEWER_RENDER_H
+
+#include "gl.h"
+#include "mesh_data.h"
+
+namespace viewer {
+
+struct mat4 {
+    float m[16] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};  // column-major
+};
+
+// Orbits around a target point with world +Y up. The model is rotated so
+// its chosen up axis maps to world +Y. Meshes are drawn relative to their
+// bounding box centre, so the default target is the origin.
+struct camera {
+    float target[3] = {0, 0, 0};  // world space
+    float yaw = 0.7f, pitch = 0.35f;
+    float distance = 3.f;
+    float scene_radius = 1.f;
+    int up_axis = 2;  // the model axis (0 = X, 1 = Y, 2 = Z) shown pointing up
+    // field of view across the narrower side of the viewport, radians
+    static constexpr float kFov = 0.70f;
+
+    // fit a scene of the given bounding radius in view
+    void frame(float radius);
+    void eye(float out[3]) const;
+    void orbit(float dx, float dy);
+    // dx, dy and the viewport size in the same units (e.g. points)
+    void pan(float dx, float dy, float viewport_w, float viewport_h);
+    void zoom(float ticks);
+
+    // model -> camera (includes the up-axis rotation)
+    mat4 view() const;
+    mat4 projection(float aspect) const;
+
+private:
+    mat4 world_view() const;
+    static float fov_y(float aspect);
+};
+
+// GPU buffers for one mesh. Move-only; frees its buffers when destroyed.
+class gpu_mesh {
+public:
+    gpu_mesh() = default;
+    ~gpu_mesh() { release(); }
+    gpu_mesh(gpu_mesh&& o) noexcept { *this = static_cast<gpu_mesh&&>(o); }
+    gpu_mesh& operator=(gpu_mesh&& o) noexcept;
+    gpu_mesh(const gpu_mesh&) = delete;
+    gpu_mesh& operator=(const gpu_mesh&) = delete;
+
+    // Uploads the triangles (flat shaded) and their edges. Positions are
+    // stored relative to origin to keep float precision near the model.
+    void set_surface(const mesh_data& m, const double origin[3]);
+    void set_features(const mesh_data& m, const edge_list& features, const double origin[3]);
+    bool empty() const { return tri_.count == 0; }
+    void release();
+
+private:
+    friend class renderer;
+    struct buffer {
+        GLuint vao = 0, vbo = 0;
+        int count = 0;  // vertices
+    };
+    static void upload(buffer& b, const float* data, size_t floats, int components_per_vertex[], int attribs);
+    static void free(buffer& b);
+
+    buffer tri_;   // position + normal per vertex
+    buffer wire_;  // GL_LINES positions
+    buffer feat_;  // GL_LINES positions
+};
+
+struct draw_style {
+    float color[3] = {0.75f, 0.78f, 0.82f};
+    bool wireframe = true;
+    bool features = true;
+};
+
+class renderer {
+public:
+    renderer() = default;
+    ~renderer();
+    renderer(const renderer&) = delete;
+    renderer& operator=(const renderer&) = delete;
+
+    bool init();
+
+    // Draws into the given framebuffer rectangle (pixels, origin bottom-left),
+    // including the background. Leaves depth test, blending and scissor off.
+    void draw(const gpu_mesh& mesh, const camera& cam, int x, int y, int w, int h, const draw_style& style);
+
+private:
+    void draw_background(int x, int y, int w, int h);
+
+    GLuint surface_prog_ = 0, line_prog_ = 0, bg_prog_ = 0;
+    GLuint bg_vao_ = 0;
+    struct {
+        GLint proj, view, color;
+    } su_{}, lu_{};
+};
+
+}  // namespace viewer
+
+#endif

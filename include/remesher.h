@@ -25,6 +25,8 @@ struct remesher_options {
     bool coarsen_features = true;
 
     // Called before each iteration with (iteration, total), 1-based.
+    // It may throw to abort remeshing; the exception propagates out of
+    // remesh() and the output vectors are left untouched.
     std::function<void(int, int)> progress;
 };
 

@@ -38,6 +38,36 @@ target_compile_options(remesher_lib PRIVATE
 add_executable(remesher src/main.cpp)
 target_link_libraries(remesher PRIVATE remesher_lib)
 
+# interactive viewer (needs GLFW and system OpenGL; slikui is vendored)
+option(REMESHER_BUILD_VIEWER "Build the interactive remesher_viewer" ON)
+if(REMESHER_BUILD_VIEWER)
+  find_package(glfw3 QUIET)
+  if(NOT glfw3_FOUND)
+    message(STATUS "GLFW not found - skipping remesher_viewer (macOS: brew install glfw, Debian/Ubuntu: apt install libglfw3-dev)")
+  elseif(NOT APPLE AND NOT UNIX)
+    message(STATUS "remesher_viewer is only set up for macOS and Linux - skipping")
+  else()
+    add_executable(remesher_viewer
+      viewer/main.cpp
+      viewer/mesh_data.cpp
+      viewer/render.cpp
+    )
+    # slikui needs C++20; the library itself stays C++17
+    target_compile_features(remesher_viewer PRIVATE cxx_std_20)
+    set_target_properties(remesher_viewer PROPERTIES CXX_STANDARD 20)
+    target_include_directories(remesher_viewer SYSTEM PRIVATE ${CMAKE_SOURCE_DIR}/third_party/slikui/include)
+    target_compile_definitions(remesher_viewer PRIVATE REMESHER_MESH_DIR="${CMAKE_SOURCE_DIR}/meshes")
+    target_link_libraries(remesher_viewer PRIVATE remesher_lib glfw)
+    target_compile_options(remesher_viewer PRIVATE $<$<CXX_COMPILER_ID:GNU,Clang,AppleClang>:-Wall -Wextra>)
+    if(APPLE)
+      target_link_libraries(remesher_viewer PRIVATE "-framework OpenGL")
+    else()
+      find_package(OpenGL REQUIRED)
+      target_link_libraries(remesher_viewer PRIVATE OpenGL::GL)
+    endif()
+  endif()
+endif()
+
 # tests
 include(CTest)
 if(BUILD_TESTING)

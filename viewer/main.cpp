@@ -1,0 +1,735 @@
+// viewer/main.cpp - interactive front end for the remesher, built with slikui.
+//
+// Load a mesh, adjust the remeshing parameters and see the result update
+// live, side by side with the input. Remeshing runs on a worker thread so
+// the UI stays responsive; a newer request cancels an older one.
+//
+// Usage: remesher_viewer [mesh.obj] [--up x|y|z] [--snapshot out.ppm]
+//   --snapshot renders one frame once the first remesh finishes, writes it
+//   as a PPM image and exits (handy for docs and smoke tests).
+
+#include "slikui.hpp"  // also brings in system OpenGL and, with GLFW available, the window wrapper
+
+#include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <cstdio>
+#include <filesystem>
+#include <memory>
+#include <string>
+#include <thread>
+#include <utility>
+#include <vector>
+
+#include "mesh_data.h"
+#include "obj_io.h"
+#include "remesher.h"
+#include "render.h"
+
+#ifndef REMESHER_MESH_DIR
+#define REMESHER_MESH_DIR "meshes"
+#endif
+
+namespace fs = std::filesystem;
+using namespace viewer;
+
+namespace {
+
+// ===========================================================================
+// Background remeshing
+// ===========================================================================
+
+struct remesh_result {
+    mesh_data mesh;
+    double seconds = 0;
+    std::string error;
+    bool cancelled = false;
+};
+
+// Runs one remesh on its own thread. Cancellation is cooperative: the
+// progress callback throws at the start of the next iteration.
+class remesh_job {
+public:
+    remesh_job(std::shared_ptr<const mesh_data> input, trimesh::remesher_options opts) {
+        thread_ = std::thread([this, input = std::move(input), opts]() mutable { run(*input, std::move(opts)); });
+    }
+    ~remesh_job() {
+        cancel();
+        if (thread_.joinable()) thread_.join();
+    }
+    remesh_job(const remesh_job&) = delete;
+    remesh_job& operator=(const remesh_job&) = delete;
+
+    void cancel() { cancel_ = true; }
+    bool finished() const { return finished_.load(std::memory_order_acquire); }
+    int iteration() const { return iteration_; }
+    int total() const { return total_; }
+
+    // only valid once finished()
+    remesh_result take_result() {
+        thread_.join();
+        return std::move(result_);
+    }
+
+private:
+    struct cancelled {};
+
+    void run(const mesh_data& in, trimesh::remesher_options opts) {
+        opts.progress = [this](int i, int n) {
+            if (cancel_) throw cancelled{};
+            total_ = n;
+            iteration_ = i;
+        };
+        const auto t0 = std::chrono::steady_clock::now();
+        try {
+            trimesh::remesh(opts, in.coords, in.tris, result_.mesh.coords, result_.mesh.tris);
+        } catch (const cancelled&) {
+            result_.cancelled = true;
+        } catch (const std::exception& e) {
+            result_.error = e.what();
+        }
+        result_.seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+        finished_.store(true, std::memory_order_release);
+    }
+
+    std::atomic<bool> cancel_{false}, finished_{false};
+    std::atomic<int> iteration_{0}, total_{0};
+    remesh_result result_;
+    std::thread thread_;  // last: the thread starts once everything else exists
+};
+
+// ===========================================================================
+// Application state
+// ===========================================================================
+
+enum class view_mode { input, output, compare };
+
+struct params {
+    float size = 0.02f;  // target edge length as a fraction of the bounding box
+    float feature_angle = 45.f;
+    int iterations = 10;
+    bool refine_features = true;
+    bool coarsen_features = true;
+};
+
+struct app_state {
+    // input
+    std::string input_path;
+    std::shared_ptr<const mesh_data> input;
+    bounds box;
+    quality_stats input_quality;
+    gpu_mesh input_gpu;
+
+    // latest result
+    mesh_data output;
+    quality_stats output_quality;
+    double output_seconds = 0;
+    gpu_mesh output_gpu;
+
+    // controls
+    params p;
+    view_mode mode = view_mode::compare;
+    bool wireframe = true;
+    bool show_features = true;
+    bool auto_remesh = true;
+    camera cam;
+
+    // work in flight
+    std::unique_ptr<remesh_job> job;
+    std::vector<std::unique_ptr<remesh_job>> cancelled_jobs;  // finishing their current iteration
+    bool dirty = false;  // parameters changed since the last remesh started
+    double dirty_since = 0;
+    bool features_dirty = false;
+    bool ui_dirty = true;
+};
+
+std::string with_commas(long long n) {
+    std::string s = std::to_string(n < 0 ? -n : n);
+    for (int i = int(s.size()) - 3; i > 0; i -= 3) s.insert(size_t(i), ",");
+    return n < 0 ? "-" + s : s;
+}
+
+std::string format(const char* fmt, double v) {
+    char buf[64];
+    std::snprintf(buf, sizeof buf, fmt, v);
+    return buf;
+}
+
+trimesh::remesher_options make_options(const app_state& st) {
+    trimesh::remesher_options o;
+    o.target_edge_length = st.p.size * st.box.longest_side;
+    o.feature_angle = st.p.feature_angle;
+    o.iterations = st.p.iterations;
+    o.refine_features = st.p.refine_features;
+    o.coarsen_features = st.p.coarsen_features;
+    return o;
+}
+
+void start_remesh(app_state& st) {
+    if (!st.input) return;
+    if (st.job) {
+        st.job->cancel();
+        st.cancelled_jobs.push_back(std::move(st.job));
+    }
+    st.job = std::make_unique<remesh_job>(st.input, make_options(st));
+    st.dirty = false;
+    st.ui_dirty = true;
+}
+
+void cancel_remesh(app_state& st) {
+    if (!st.job) return;
+    st.job->cancel();
+    st.cancelled_jobs.push_back(std::move(st.job));
+    st.ui_dirty = true;
+}
+
+void mark_dirty(app_state& st, double now) {
+    st.dirty = true;
+    st.dirty_since = now;
+    st.ui_dirty = true;
+}
+
+// Loads a mesh, replacing the current input. Returns an error message, or
+// an empty string on success.
+std::string load_mesh(app_state& st, const std::string& path) {
+    auto m = std::make_shared<mesh_data>();
+    try {
+        trimesh::load_obj(path, m->coords, m->tris);
+    } catch (const std::exception& e) {
+        return e.what();
+    }
+    cancel_remesh(st);
+    st.input_path = path;
+    st.input = m;
+    st.box = compute_bounds(*m);
+    st.input_quality = compute_quality(*m);
+    st.input_gpu.set_surface(*m, st.box.center);
+    st.output = mesh_data{};
+    st.output_gpu.release();
+    st.cam.frame(float(st.box.radius));
+    st.features_dirty = true;
+    st.dirty = true;
+    st.dirty_since = -1e9;  // remesh straight away
+    st.ui_dirty = true;
+    return {};
+}
+
+// Collects a finished job, if any. Returns an error message to show, if any.
+std::string poll_jobs(app_state& st) {
+    std::erase_if(st.cancelled_jobs, [](const std::unique_ptr<remesh_job>& j) { return j->finished(); });
+    if (!st.job || !st.job->finished()) return {};
+    remesh_result r = st.job->take_result();
+    st.job.reset();
+    st.ui_dirty = true;
+    if (r.cancelled) return {};
+    if (!r.error.empty()) return "Remeshing failed: " + r.error;
+    st.output = std::move(r.mesh);
+    st.output_seconds = r.seconds;
+    st.output_quality = compute_quality(st.output);
+    st.output_gpu.set_surface(st.output, st.box.center);
+    st.features_dirty = true;
+    return {};
+}
+
+void refresh_features(app_state& st) {
+    if (!st.features_dirty) return;
+    st.features_dirty = false;
+    if (st.input) st.input_gpu.set_features(*st.input, feature_edges(*st.input, st.p.feature_angle), st.box.center);
+    if (!st.output.empty())
+        st.output_gpu.set_features(st.output, feature_edges(st.output, st.p.feature_angle), st.box.center);
+}
+
+std::vector<std::string> sample_meshes() {
+    std::vector<std::string> names;
+    std::error_code ec;
+    for (const auto& e : fs::directory_iterator(REMESHER_MESH_DIR, ec)) {
+        if (e.path().extension() == ".obj") names.push_back(e.path().stem().string());
+    }
+    std::sort(names.begin(), names.end());
+    return names;
+}
+
+bool write_ppm(const std::string& path, int w, int h) {
+    std::vector<unsigned char> px(size_t(w) * size_t(h) * 3);
+    glPixelStorei(GL_PACK_ALIGNMENT, 1);
+    glReadPixels(0, 0, w, h, GL_RGB, GL_UNSIGNED_BYTE, px.data());
+    FILE* f = std::fopen(path.c_str(), "wb");
+    if (!f) return false;
+    std::fprintf(f, "P6\n%d %d\n255\n", w, h);
+    for (int y = h - 1; y >= 0; y--) std::fwrite(&px[size_t(y) * size_t(w) * 3], 1, size_t(w) * 3, f);
+    return std::fclose(f) == 0;
+}
+
+// ===========================================================================
+// UI
+// ===========================================================================
+
+// The root widget: owns the 3D view area, handles orbit/pan/zoom, and docks
+// the control panel on the right and the overlays inside the view.
+class viewport : public slikui::Widget {
+public:
+    app_state* st = nullptr;
+    slikui::Widget* panel = nullptr;
+    slikui::Widget* hint = nullptr;
+    slikui::Widget* caption_left = nullptr;
+    slikui::Widget* caption_right = nullptr;
+    slikui::Rect scene;  // the 3D area, in logical pixels
+
+    slikui::Size measure(const slikui::Constraints& c) override { return c.clamp({960.f, 640.f}); }
+
+    void arrange(const slikui::Rect& area) override {
+        bounds = area;
+        const float margin = 12.f;
+        float panel_w = 0;
+        if (panel) {
+            const slikui::Size s = panel->measure(slikui::Constraints::loose({slikui::kInfinite, area.h}));
+            panel_w = s.w;
+            panel->arrange({area.right() - panel_w, area.y, panel_w, area.h});
+        }
+        scene = {area.x, area.y, std::max(0.f, area.w - panel_w), area.h};
+
+        const slikui::Rect inner = scene.inset(margin);
+        if (hint) {
+            const slikui::Size s = hint->measure(slikui::Constraints::loose({inner.w, inner.h}));
+            hint->arrange({inner.x, inner.bottom() - s.h, s.w, s.h});
+        }
+        const bool split = st && st->mode == view_mode::compare;
+        if (caption_left) {
+            const slikui::Size s = caption_left->measure(slikui::Constraints::loose({inner.w, inner.h}));
+            caption_left->arrange({inner.x, inner.y, s.w, s.h});
+        }
+        if (caption_right) {
+            caption_right->visible = split;
+            const slikui::Size s = caption_right->measure(slikui::Constraints::loose({inner.w, inner.h}));
+            caption_right->arrange({scene.x + scene.w * 0.5f + margin, inner.y, s.w, s.h});
+        }
+    }
+
+    bool on_event(const slikui::Event& e) override {
+        using T = slikui::Event::Type;
+        switch (e.type) {
+        case T::MousePress:
+            if (!st || !scene.contains(e.pos) || drag_button_ >= 0) return false;
+            drag_button_ = e.button;
+            pan_ = e.button == slikui::MouseRight || e.button == slikui::MouseMiddle || e.shift();
+            ctx->capture_mouse(this);
+            return true;
+        case T::MouseMove:
+            if (drag_button_ < 0) return false;
+            if (pan_)
+                st->cam.pan(e.delta.x, e.delta.y, st->mode == view_mode::compare ? scene.w * 0.5f : scene.w,
+                            scene.h);
+            else
+                st->cam.orbit(e.delta.x, e.delta.y);
+            return true;
+        case T::MouseRelease:
+            if (e.button != drag_button_) return false;
+            drag_button_ = -1;
+            ctx->release_mouse(this);
+            return true;
+        case T::Scroll:
+            if (!st || !scene.contains(e.pos)) return false;
+            st->cam.zoom(e.scroll.y);
+            return true;
+        default:
+            return false;
+        }
+    }
+
+    const char* widget_type() const override { return "RemesherViewport"; }
+
+private:
+    int drag_button_ = -1;
+    bool pan_ = false;
+};
+
+slikui::Panel& add_overlay(slikui::Widget& parent, const std::string& text, slikui::Label** label) {
+    auto& p = parent.add<slikui::Panel>();
+    p.set_padding(slikui::Padding::sym(10, 5));
+    p.set_background(slikui::Color(0, 0, 0, 130));
+    p.set_radius(7);
+    auto& l = p.add<slikui::Label>(text);
+    l.set_color(slikui::Color(255, 255, 255, 200));
+    if (label) *label = &l;
+    return p;
+}
+
+// Widgets whose contents change as the app runs.
+struct ui_refs {
+    slikui::Label* file = nullptr;
+    slikui::Label* size_abs = nullptr;
+    slikui::Button* remesh = nullptr;
+    slikui::ProgressBar* progress = nullptr;
+    slikui::Label* status = nullptr;
+    slikui::Table* stats = nullptr;
+    slikui::Plot* histogram = nullptr;
+    slikui::Label* caption_left = nullptr;
+    slikui::Label* caption_right = nullptr;
+    slikui::Dropdown* samples = nullptr;
+    slikui::Button* save = nullptr;
+};
+
+void update_ui(app_state& st, ui_refs& ui) {
+    const bool running = st.job != nullptr;
+    const bool have_output = !st.output.empty();
+
+    ui.file->set_text(st.input_path.empty() ? "no mesh loaded" : fs::path(st.input_path).filename().string());
+    ui.size_abs->set_text("= " + format("%.4g", st.p.size * st.box.longest_side) + " model units");
+    ui.remesh->set_text(running ? "Cancel" : "Remesh");
+    ui.remesh->set_variant(running ? slikui::Button::Variant::Default : slikui::Button::Variant::Primary);
+    ui.save->enabled = have_output;
+
+    if (running) {
+        const int i = st.job->iteration(), n = st.job->total();
+        ui.progress->set_value(n > 0 ? float(i - 1) / float(n) : 0.f);
+        ui.status->set_text(n > 0 ? "Iteration " + std::to_string(i) + " of " + std::to_string(n)
+                                  : "Preparing...");
+    } else {
+        ui.progress->set_value(have_output ? 1.f : 0.f);
+        if (have_output && st.dirty && !st.auto_remesh)
+            ui.status->set_text("Parameters changed - press Remesh");
+        else if (have_output)
+            ui.status->set_text("Done in " + format("%.2f", st.output_seconds) + " s");
+        else
+            ui.status->set_text("");
+    }
+
+    auto tri_count = [](const mesh_data& m) { return with_commas(m.num_triangles()) + " triangles"; };
+    const std::string in_caption = st.input ? "Input  |  " + tri_count(*st.input) : "Input";
+    const std::string out_caption = have_output ? "Remeshed  |  " + tri_count(st.output) : "Remeshed  |  working...";
+    switch (st.mode) {
+    case view_mode::input: ui.caption_left->set_text(in_caption); break;
+    case view_mode::output: ui.caption_left->set_text(out_caption); break;
+    case view_mode::compare:
+        ui.caption_left->set_text(in_caption);
+        ui.caption_right->set_text(out_caption);
+        break;
+    }
+
+    // statistics table: input vs remeshed
+    const quality_stats& qi = st.input_quality;
+    const quality_stats& qo = st.output_quality;
+    auto out = [&](const std::string& s) { return have_output ? s : std::string("-"); };
+    const int ni = st.input ? st.input->num_triangles() : 0;
+    const int vi = st.input ? st.input->num_vertices() : 0;
+    ui.stats->set_rows({
+        {"Triangles", with_commas(ni), out(with_commas(st.output.num_triangles()))},
+        {"Vertices", with_commas(vi), out(with_commas(st.output.num_vertices()))},
+        {"Mean edge", format("%#.4g", qi.mean_edge_length), out(format("%#.4g", qo.mean_edge_length))},
+        {"Edge spread", format("%.0f%%", 100 * qi.edge_length_cv), out(format("%.0f%%", 100 * qo.edge_length_cv))},
+        {"Min angle", format("%.1f deg", qi.worst_min_angle), out(format("%.1f deg", qo.worst_min_angle))},
+        {"Angles < 30", format("%.1f%%", 100 * qi.frac_below_30), out(format("%.1f%%", 100 * qo.frac_below_30))},
+    });
+
+    // histogram of each triangle's smallest angle: bars for the result,
+    // a line for the input
+    auto series = [](const quality_stats& q) {
+        std::vector<slikui::Vec2> pts;
+        for (int b = 0; b < quality_stats::kBins; b++)
+            pts.push_back({float((b + 0.5) * quality_stats::kBinWidth), float(100 * q.min_angle_histogram[size_t(b)])});
+        return pts;
+    };
+    ui.histogram->clear_series();
+    float ymax = 10.f;
+    for (double h : qi.min_angle_histogram) ymax = std::max(ymax, float(100 * h));
+    if (have_output) {
+        for (double h : qo.min_angle_histogram) ymax = std::max(ymax, float(100 * h));
+        ui.histogram->add_series(series(qo), slikui::Color::from_hex(0xFF9A2E));
+    } else {
+        ui.histogram->add_series({}, slikui::Color::from_hex(0xFF9A2E));
+    }
+    if (st.input) ui.histogram->add_series(series(qi), slikui::Color::from_hex(0x8FB2E8));
+    ui.histogram->set_x_range(0.f, 60.f).set_y_range(0.f, ymax * 1.1f);
+}
+
+slikui::Slider& add_param_slider(slikui::Container& col, const char* label, float min, float max, float value,
+                                 const char* fmt, std::function<void(float)> on_change) {
+    auto& s = col.add<slikui::Slider>(min, max);
+    s.set_label(label);
+    s.set_format(fmt);
+    s.set_value(value, false);
+    s.on_change(std::move(on_change));
+    return s;
+}
+
+struct cli_args {
+    std::string mesh;
+    std::string snapshot;
+    int up_axis = 2;
+};
+
+cli_args parse_args(int argc, char** argv) {
+    cli_args a;
+    for (int i = 1; i < argc; i++) {
+        const std::string arg = argv[i];
+        if (arg == "--snapshot" && i + 1 < argc)
+            a.snapshot = argv[++i];
+        else if (arg == "--up" && i + 1 < argc)
+            a.up_axis = std::clamp(argv[++i][0] - 'x', 0, 2);
+        else
+            a.mesh = arg;
+    }
+    if (a.mesh.empty()) a.mesh = std::string(REMESHER_MESH_DIR) + "/bunny.obj";
+    return a;
+}
+
+}  // namespace
+
+int main(int argc, char** argv) {
+    const cli_args args = parse_args(argc, argv);
+
+    slikui::glfw::GlfwWindow win(1440, 900, "remesher");
+    win.set_min_size(900, 560);
+    if (!win.ok()) return 1;
+
+    slikui::opengl::OpenglSink sink;
+    if (!sink.init()) return 1;
+    renderer gfx;
+    if (!gfx.init()) return 1;
+
+    slikui::Context ctx(sink);
+    const std::string font = slikui::find_system_font();
+    if (font.empty() || !ctx.load_font_file(font))
+        ctx.load_font_memory(slikui::text::default_font_data(), slikui::text::default_font_size());
+
+    app_state st;
+    st.cam.up_axis = args.up_axis;
+    ui_refs ui;
+    double now = 0;
+
+    auto toast = [&](const std::string& msg) {
+        ctx.push_toast(std::make_unique<slikui::Toast>(msg), 4.0);
+    };
+    auto open_mesh = [&](const std::string& path) {
+        const std::string err = load_mesh(st, path);
+        if (!err.empty()) toast(err);
+    };
+
+    auto& root = ctx.set_root<viewport>();
+    root.st = &st;
+
+    // ----- control panel -----
+    auto& panel = root.add<slikui::Panel>();
+    root.panel = &panel;
+    panel.set_padding(14).set_gap(10);
+    panel.set_background(slikui::Color::from_hex(0x15171C));
+    panel.set_border(slikui::Color(255, 255, 255, 22));
+    panel.draw_border_ = true;
+
+    auto& scroll = panel.add<slikui::ScrollArea>();
+    scroll.hint_w_ = 330.f;
+    scroll.hint_h_ = 1e5f;  // fill the panel's height
+    scroll.content().set_gap(10);
+    scroll.add<slikui::Label>("remesher").set_font_size(20).set_bold();
+    scroll.add<slikui::Label>("Feature-preserving isotropic remeshing").set_color(ctx.theme().text_dim);
+
+    auto& acc = scroll.add<slikui::Accordion>();
+    acc.set_gap(6);
+    acc.set_exclusive(false);
+
+    // Mesh
+    auto& sec_mesh = acc.add_section("Mesh", true);
+    sec_mesh.set_gap(8);
+    const std::vector<std::string> samples = sample_meshes();
+    auto& samples_dd = sec_mesh.add<slikui::Dropdown>();
+    ui.samples = &samples_dd;
+    samples_dd.set_items(samples).set_placeholder("Sample meshes").on_select([&](size_t i) {
+        open_mesh(std::string(REMESHER_MESH_DIR) + "/" + samples[i] + ".obj");
+    });
+    auto& file_row = sec_mesh.add<slikui::Row>();
+    file_row.set_gap(8);
+    file_row.add<slikui::Button>("Open...").on_click([&] {
+        auto fb = std::make_unique<slikui::FileBrowser>(slikui::FileBrowser::Mode::Open, "Open mesh");
+        fb->set_filters({"*.obj"});
+        fb->set_path(st.input_path.empty() ? std::string(REMESHER_MESH_DIR)
+                                           : fs::path(st.input_path).parent_path().string());
+        fb->on_pick([&](const std::string& path) { open_mesh(path); });
+        ctx.open_dialog(std::move(fb));
+    });
+    ui.file = &file_row.add<slikui::Label>("");
+    ui.file->set_color(ctx.theme().text_dim);
+
+    // Parameters
+    auto& sec_params = acc.add_section("Remeshing", true);
+    sec_params.set_gap(8);
+    add_param_slider(sec_params, "Edge length (fraction of size)", 0.004f, 0.1f, st.p.size, "%.3f",
+                     [&](float v) {
+                         st.p.size = v;
+                         mark_dirty(st, now);
+                     })
+        .set_log_scale(true);
+    ui.size_abs = &sec_params.add<slikui::Label>("");
+    ui.size_abs->set_color(ctx.theme().text_dim);
+    add_param_slider(sec_params, "Feature angle", 0.f, 180.f, st.p.feature_angle, "%.0f deg", [&](float v) {
+        st.p.feature_angle = v;
+        st.features_dirty = true;
+        mark_dirty(st, now);
+    }).set_step(1.f);
+    add_param_slider(sec_params, "Iterations", 1.f, 40.f, float(st.p.iterations), "%.0f", [&](float v) {
+        st.p.iterations = int(v + 0.5f);
+        mark_dirty(st, now);
+    }).set_step(1.f);
+    sec_params.add<slikui::Checkbox>("Split feature edges", st.p.refine_features).on_change([&](bool v) {
+        st.p.refine_features = v;
+        mark_dirty(st, now);
+    });
+    sec_params.add<slikui::Checkbox>("Collapse feature edges", st.p.coarsen_features).on_change([&](bool v) {
+        st.p.coarsen_features = v;
+        mark_dirty(st, now);
+    });
+    auto& run_row = sec_params.add<slikui::Row>();
+    run_row.set_gap(8);
+    run_row.add<slikui::Checkbox>("Update automatically", st.auto_remesh).on_change([&](bool v) {
+        st.auto_remesh = v;
+        st.ui_dirty = true;
+    });
+    run_row.add<slikui::Spacer>();
+    ui.remesh = &run_row.add<slikui::Button>("Remesh");
+    ui.remesh->set_variant(slikui::Button::Variant::Primary);
+    ui.remesh->on_click([&] {
+        if (st.job)
+            cancel_remesh(st);
+        else
+            start_remesh(st);
+    });
+    ui.progress = &sec_params.add<slikui::ProgressBar>();
+    ui.status = &sec_params.add<slikui::Label>("");
+    ui.status->set_color(ctx.theme().text_dim);
+
+    // Display
+    auto& sec_view = acc.add_section("Display", true);
+    sec_view.set_gap(8);
+    sec_view.add<slikui::Tabs>()
+        .set_tabs({"Input", "Remeshed", "Compare"})
+        .set_selected(size_t(st.mode))
+        .on_change([&](size_t i) {
+            st.mode = view_mode(i);
+            st.ui_dirty = true;
+        });
+    auto& up_row = sec_view.add<slikui::Row>();
+    up_row.set_gap(8);
+    up_row.add<slikui::Label>("Up axis");
+    up_row.add<slikui::Spacer>();
+    up_row.add<slikui::Tabs>()
+        .set_tabs({"X", "Y", "Z"})
+        .set_selected(size_t(st.cam.up_axis))
+        .on_change([&](size_t i) { st.cam.up_axis = int(i); });
+    sec_view.add<slikui::Checkbox>("Wireframe", st.wireframe).on_change([&](bool v) { st.wireframe = v; });
+    sec_view.add<slikui::Checkbox>("Feature edges", st.show_features).on_change([&](bool v) {
+        st.show_features = v;
+    });
+    sec_view.add<slikui::Button>("Reset view").on_click([&] { st.cam.frame(float(st.box.radius)); });
+
+    // Quality
+    auto& sec_quality = acc.add_section("Quality", true);
+    sec_quality.set_gap(8);
+    ui.stats = &sec_quality.add<slikui::Table>();
+    ui.stats->set_columns({{"", 104, false}, {"Input", 92, true}, {"Remeshed", 92, true}});
+    sec_quality.add<slikui::Label>("Smallest angle per triangle (% of triangles)").set_color(ctx.theme().text_dim);
+    ui.histogram = &sec_quality.add<slikui::Plot>();
+    ui.histogram->set_bars(true);
+    auto& legend = sec_quality.add<slikui::Row>();
+    legend.set_gap(14);
+    legend.add<slikui::Label>("bars: remeshed").set_color(slikui::Color::from_hex(0xFF9A2E));
+    legend.add<slikui::Label>("line: input").set_color(slikui::Color::from_hex(0x8FB2E8));
+    sec_quality.add<slikui::Label>("0 to 60 deg; equilateral triangles are 60").set_color(ctx.theme().text_dim);
+
+    ui.save = &scroll.add<slikui::Button>("Save remeshed mesh...");
+    ui.save->on_click([&] {
+        if (st.output.empty()) return;
+        auto fb = std::make_unique<slikui::FileBrowser>(slikui::FileBrowser::Mode::Save, "Save remeshed mesh");
+        fb->set_filters({"*.obj"});
+        fb->set_path(fs::current_path().string());
+        fb->name_field().set_text(fs::path(st.input_path).stem().string() + "_remesh.obj");
+        fb->on_pick([&](const std::string& path) {
+            try {
+                trimesh::save_obj(path, st.output.coords, st.output.tris);
+                toast("Saved " + fs::path(path).filename().string());
+            } catch (const std::exception& e) {
+                toast(e.what());
+            }
+        });
+        ctx.open_dialog(std::move(fb));
+    });
+
+    // ----- overlays inside the 3D view -----
+    root.caption_left = &add_overlay(root, "", &ui.caption_left);
+    root.caption_right = &add_overlay(root, "", &ui.caption_right);
+    root.hint = &add_overlay(root, "drag: orbit  |  right-drag or shift-drag: pan  |  scroll: zoom", nullptr);
+
+    // Ctrl+R / Cmd+R remeshes now
+    for (unsigned mod : {unsigned(slikui::ModCtrl), unsigned(slikui::ModSuper)}) {
+        ctx.add_shortcut(slikui::Key::R, mod, [&] { start_remesh(st); });
+    }
+
+    open_mesh(args.mesh);
+
+    // ----- frame loop -----
+    auto last = std::chrono::steady_clock::now();
+    bool snapshot_pending = !args.snapshot.empty();
+    while (!win.should_close()) {
+        win.dispatch(ctx);
+        ctx.set_frame_size(win.point_size());
+        ctx.theme().scale = win.ui_scale();
+        sink.set_scale(win.ui_scale());
+
+        const auto t = std::chrono::steady_clock::now();
+        const double dt = std::chrono::duration<double>(t - last).count();
+        last = t;
+        now += dt;
+
+        // remesh shortly after the last parameter change, so dragging a
+        // slider doesn't restart the work on every step
+        if (st.auto_remesh && st.dirty && now - st.dirty_since > 0.3) start_remesh(st);
+        const std::string err = poll_jobs(st);
+        if (!err.empty()) toast(err);
+        refresh_features(st);
+        if (st.ui_dirty || st.job) {
+            update_ui(st, ui);
+            st.ui_dirty = false;
+        }
+
+        ctx.tick(slikui::Time{now, slikui::clamp_dt(dt)});
+
+        // ----- 3D scene, then the UI on top -----
+        int fw = 0, fh = 0;
+        glfwGetFramebufferSize(win.handle(), &fw, &fh);
+        const slikui::Vec2 pts = win.point_size();
+        const float scale = pts.x > 0 ? float(fw) / pts.x : 1.f;
+        glViewport(0, 0, fw, fh);
+        glClearColor(0.05f, 0.055f, 0.065f, 1.f);
+        glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+
+        const int sx = int(root.scene.x * scale), sw = int(root.scene.w * scale);
+        const int sh = int(root.scene.h * scale), sy = fh - int((root.scene.y + root.scene.h) * scale);
+        draw_style in_style, out_style;
+        in_style.color[0] = 0.60f, in_style.color[1] = 0.67f, in_style.color[2] = 0.78f;
+        out_style.color[0] = 0.86f, out_style.color[1] = 0.80f, out_style.color[2] = 0.70f;
+        for (draw_style* s : {&in_style, &out_style}) {
+            s->wireframe = st.wireframe;
+            s->features = st.show_features;
+        }
+        switch (st.mode) {
+        case view_mode::input: gfx.draw(st.input_gpu, st.cam, sx, sy, sw, sh, in_style); break;
+        case view_mode::output: gfx.draw(st.output_gpu, st.cam, sx, sy, sw, sh, out_style); break;
+        case view_mode::compare: {
+            const int gap = std::max(1, int(scale));
+            const int half = (sw - gap) / 2;
+            gfx.draw(st.input_gpu, st.cam, sx, sy, half, sh, in_style);
+            gfx.draw(st.output_gpu, st.cam, sx + half + gap, sy, sw - half - gap, sh, out_style);
+            break;
+        }
+        }
+        glViewport(0, 0, fw, fh);
+
+        ctx.render(false);  // no background fill: the scene shows through
+
+        if (snapshot_pending && !st.job && !st.dirty && !st.output.empty()) {
+            const bool ok = write_ppm(args.snapshot, fw, fh);
+            std::printf("%s %s\n", ok ? "wrote" : "could not write", args.snapshot.c_str());
+            return ok ? 0 : 1;
+        }
+        win.swap();
+    }
+    return 0;
+}
