@@ -158,6 +158,46 @@ void test_sample_mesh_is_deterministic_and_manifold() {
     CHECK(is_closed_manifold(a));
 }
 
+// Number of zero-area triangles (including ones with coincident vertices).
+int count_degenerate(const tri_mesh& m) {
+    int n = 0;
+    for (size_t t = 0; t < m.tris.size(); t += 3) {
+        vec3d p[3];
+        for (int k = 0; k < 3; k++) {
+            const int v = m.tris[t + k];
+            p[k] = vec3d(m.coords[3 * v], m.coords[3 * v + 1], m.coords[3 * v + 2]);
+        }
+        const double longest = std::max({(p[1] - p[0]).length(), (p[2] - p[1]).length(), (p[0] - p[2]).length()});
+        if (triangle_normal(p[0], p[1], p[2]).length() <= 1e-10 * longest * longest)
+            n++;
+    }
+    return n;
+}
+
+// Both meshes used to come out with coincident vertices: a collapse along a
+// straight feature line could leave three vertices in a row, making a flat
+// triangle the remesher could never repair.
+void test_no_degenerate_triangles() {
+    for (const char* name : {"bunny", "gear2"}) {
+        tri_mesh in;
+        load_obj(std::string(MESH_DIR) + "/" + name + ".obj", in.coords, in.tris);
+        double lo[3] = {in.coords[0], in.coords[1], in.coords[2]}, hi[3] = {lo[0], lo[1], lo[2]};
+        for (size_t i = 0; i < in.coords.size(); i += 3)
+            for (int k = 0; k < 3; k++) {
+                lo[k] = std::min(lo[k], in.coords[i + k]);
+                hi[k] = std::max(hi[k], in.coords[i + k]);
+            }
+        remesher_options opts;  // the command line tool's defaults
+        opts.target_edge_length = 0.02 * std::max({hi[0] - lo[0], hi[1] - lo[1], hi[2] - lo[2]});
+        const tri_mesh out = run_remesh(in, opts);
+        const int degenerate = count_degenerate(out);
+        if (degenerate)
+            std::cerr << name << ": " << degenerate << " degenerate triangles\n";
+        CHECK(degenerate == 0);
+        CHECK(is_closed_manifold(out));
+    }
+}
+
 void test_progress_callback() {
     remesher_options opts;
     opts.target_edge_length = 0.5;
@@ -237,6 +277,7 @@ int main() {
     } tests[] = {
         {"cube_preserves_features", test_cube_preserves_features},
         {"sample_mesh_is_deterministic_and_manifold", test_sample_mesh_is_deterministic_and_manifold},
+        {"no_degenerate_triangles", test_no_degenerate_triangles},
         {"progress_callback", test_progress_callback},
         {"invalid_options", test_invalid_options},
         {"obj_io", test_obj_io},

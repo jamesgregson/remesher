@@ -1,5 +1,6 @@
 #include "remesher.h"
 
+#include <algorithm>
 #include <cmath>
 #include <memory>
 #include <stdexcept>
@@ -18,11 +19,21 @@ namespace {
 // pointers) stay valid if a vertex is deleted while edges are processed
 using edge = std::pair<int, int>;
 
+// Collapses may not leave the local worst angle below this (radians),
+// unless it was already worse before.
+constexpr double kMinCollapseAngle = 1.0 * pi / 180.0;
+
+// Edges whose two triangles meet at a dihedral angle below this (radians)
+// count as nearly coplanar: collapses never turn them into features.
+constexpr double kCoplanarAngle = 10.0 * pi / 180.0;
+
 class remesher {
 public:
     remesher(const remesher_options& opts, const std::vector<double>& coords, const std::vector<int>& tris)
         : m_opts(opts),
           m_feature_threshold(std::cos(opts.feature_angle * pi / 180.0)),
+          // never stricter than the feature test itself
+          m_coplanar_threshold(std::cos(std::min(kCoplanarAngle, opts.feature_angle * pi / 180.0))),
           m_closest_point_search_radius(2.0 * opts.target_edge_length) {
         build_mesh(coords, tris);
         label_features();
@@ -124,29 +135,40 @@ private:
         return true;
     }
 
-    // Moves each non-feature vertex to the area-weighted average of the
-    // centroids of its adjacent triangles, then projects it back onto
-    // the input surface.
+    // Tangential smoothing: moves each non-feature vertex towards the
+    // area-weighted average of the centroids of its adjacent triangles,
+    // but only within its tangent plane, then projects it back onto the
+    // input surface. Dropping the normal component keeps vertices from
+    // being pulled off the surface (and the projection from having to
+    // pull them back, which can snap them onto sharp creases).
     void smooth() {
         for (auto& kv : m_mesh.vertices()) {
             vertex* v = kv.second;
             if (v->is_feature())
                 continue;
 
-            vec3d vpos(0.0, 0.0, 0.0);
+            vec3d target(0.0, 0.0, 0.0);
+            vec3d normal(0.0, 0.0, 0.0);
             double wgt = 0.0;
             for (triangle* t : v->triangles()) {
-                const double w = t->normal().length();
-                vpos += w * (t->vtx(0)->pos() + t->vtx(1)->pos() + t->vtx(2)->pos()) / 3.0;
+                const vec3d n = t->normal();  // length is twice the area
+                const double w = n.length();
+                target += w * (t->vtx(0)->pos() + t->vtx(1)->pos() + t->vtx(2)->pos()) / 3.0;
+                normal += n;
                 wgt += w;
             }
             // isolated vertices (e.g. unreferenced in the input) have
             // no neighbourhood to average over
             if (wgt <= 0.0)
                 continue;
-            vpos /= wgt;
+            target /= wgt;
 
-            v->pos() = project(vpos);
+            vec3d move = target - v->pos();
+            const double nn = normal.length_squared();
+            if (nn > 0.0)
+                move -= normal * (normal.dot(move) / nn);
+
+            v->pos() = project(v->pos() + move);
         }
     }
 
@@ -242,8 +264,14 @@ private:
 
         vertex* c = t0->other(a, b);
         vertex* d = t1->other(a, b);
-        vertex* m = m_mesh.add_vertex((a->pos() + b->pos()) * 0.5);
-        m->pos() = project(m->pos());
+        const vec3d mid = (a->pos() + b->pos()) * 0.5;
+        vertex* m = m_mesh.add_vertex(project(mid));
+        // Projection can snap the new vertex into line with existing ones
+        // (e.g. onto a sharp crease), making a new triangle degenerate; keep
+        // the plain midpoint then, which smoothing re-projects later.
+        if (split_min_angle(a, b, c, d, m->pos()) < kMinCollapseAngle &&
+            split_min_angle(a, b, c, d, mid) > split_min_angle(a, b, c, d, m->pos()))
+            m->pos() = mid;
 
         if (update_mesh_guarded({t0, t1}, {a, m, c, a, d, m, b, m, d, b, c, m})) {
             if (is_feature_edge) {
@@ -256,8 +284,29 @@ private:
         return true;
     }
 
+    // True if both triangles on edge (a,b) exist and meet at a dihedral
+    // angle below the coplanar threshold. Boundary edges are never coplanar.
+    bool is_nearly_coplanar(const vertex* a, const vertex* b) const {
+        const triangle* t0 = m_mesh.tri_for_edge(a, b);
+        const triangle* t1 = m_mesh.tri_for_edge(b, a);
+        if (!t0 || !t1)
+            return false;
+        vec3d n0 = t0->normal(), n1 = t1->normal();
+        if (n0.normalize() <= 0.0 || n1.normalize() <= 0.0)
+            return false;  // degenerate: no meaningful dihedral angle
+        return n0.dot(n1) > m_coplanar_threshold;
+    }
+
+    // Smallest angle of the four triangles made by splitting edge (a,b),
+    // shared by triangles (a,b,c) and (b,a,d), at point p.
+    static double split_min_angle(const vertex* a, const vertex* b, const vertex* c, const vertex* d,
+                                  const vec3d& p) {
+        return std::min({min_triangle_angle(a->pos(), p, c->pos()), min_triangle_angle(p, b->pos(), c->pos()),
+                         min_triangle_angle(b->pos(), p, d->pos()), min_triangle_angle(p, a->pos(), d->pos())});
+    }
+
     // Collapses edge (a,b) by merging b into a, unless that would flip a
-    // triangle or alter a feature.
+    // triangle, create a degenerate one, or alter a feature.
     void try_collapse(vertex* a, vertex* b) {
         const bool is_feature_edge = m_mesh.edge_is_feature(a, b);
         if (is_feature_edge && !m_opts.coarsen_features)
@@ -266,6 +315,13 @@ private:
         if (!is_feature_edge && b->is_feature())
             return;
 
+        // worst angle around b now; the collapse must not make it worse if
+        // that would leave a degenerate triangle
+        double old_min = pi;
+        for (triangle* t : b->triangles())
+            old_min = std::min(old_min, min_component(t->angles()));
+
+        double new_min = pi;
         std::vector<triangle*> rmtri;
         std::vector<vertex*> addtrivtx;
         std::vector<std::pair<vertex*, vertex*>> newfeatures;
@@ -283,6 +339,7 @@ private:
             const vec3d newnrm = triangle_normal(a->pos(), t1->pos(), t2->pos());
             if (newnrm.dot(curnrm) <= 0.0)
                 return;
+            new_min = std::min(new_min, min_triangle_angle(a->pos(), t1->pos(), t2->pos()));
 
             if (m_mesh.edge_is_feature(b, t1))
                 newfeatures.emplace_back(a, t1);
@@ -295,15 +352,27 @@ private:
             addtrivtx.push_back(t2);
         }
 
+        // The normal test above misses triangles that collapse flat (e.g.
+        // three vertices along a straight feature line): their normals
+        // vanish but can round to a tiny positive dot product.
+        if (new_min < kMinCollapseAngle && new_min < old_min)
+            return;
+
         if (update_mesh_guarded(rmtri, addtrivtx)) {
             m_mesh.remove_vertex(b);
-            for (auto& f : newfeatures)
-                m_mesh.mark_as_feature(f.first, f.second);
+            // b's feature edges carry over to a, except where the new edge
+            // lies in a (nearly) flat region: when b was a corner of a
+            // feature line, the new edge can cut across a face instead
+            for (auto& f : newfeatures) {
+                if (!is_nearly_coplanar(f.first, f.second))
+                    m_mesh.mark_as_feature(f.first, f.second);
+            }
         }
     }
 
     remesher_options                          m_opts;
     double                                    m_feature_threshold;
+    double                                    m_coplanar_threshold;
     double                                    m_closest_point_search_radius;
     geom::closest_point_on_mesh<double, vec3d> m_proj;
     mesh                                      m_mesh;
