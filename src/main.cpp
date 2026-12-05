@@ -43,7 +43,7 @@ int main(int argc, const char** argv) {
     clopts.add_optional_parameter("-curv",   ARGUMENT_DOUBLE, &opts.curvature_angle, 1, "shorten edges where the surface curves so its normal turns at most this many degrees per edge (0: uniform)");
     clopts.add_optional_parameter("-maxrefine", ARGUMENT_DOUBLE, &opts.max_refinement, 1, "curvature refinement never makes edges shorter than the target edge length divided by this");
     clopts.add_optional_parameter("-stripwidth", ARGUMENT_DOUBLE, &opts.feature_strip_width, 1, "creases on input triangles thinner than this fraction of the target edge length are judged across them (0: off)");
-    clopts.add_optional_parameter("-minfeature", ARGUMENT_DOUBLE, &opts.min_feature_length, 1, "drop dangling crease lines and small crease loops shorter than this fraction of the target edge length (0: off)");
+    clopts.add_optional_parameter("-minfeature", ARGUMENT_DOUBLE, &opts.min_feature_length, 1, "drop dangling crease lines shorter than this fraction of the target edge length; loops are never dropped (0: off)");
     clopts.add_optional_parameter("-minloop", ARGUMENT_INT,   &opts.min_loop_vertices, 1, "never coarsen a closed feature or boundary loop below this many vertices (0: no limit)");
     bool no_align = false;
     clopts.add_optional_parameter("-noalign",    ARGUMENT_FLAG, &no_align, 0, "don't flip diagonals to follow the input's curvature");
@@ -52,6 +52,8 @@ int main(int argc, const char** argv) {
     clopts.add_optional_parameter("-merge",      ARGUMENT_FLAG, &merge, 0, "merge input vertices with exactly the same coordinates before remeshing");
     bool no_input_flip = false, no_angle_flip = false, no_valence_collapse = false, no_balance = false, no_valence4 = false, untracked = false, no_valence3 = false;
     clopts.add_optional_parameter("-noflip",     ARGUMENT_FLAG, &no_input_flip, 0, "don't flip edges between coplanar input triangles before remeshing");
+    bool no_caps = false;
+    clopts.add_optional_parameter("-nocaps",     ARGUMENT_FLAG, &no_caps, 0, "don't remove input caps (smallest angle < 1 deg, largest > 150) on the crease network before remeshing");
     clopts.add_optional_parameter("-noangleflip", ARGUMENT_FLAG, &no_angle_flip, 0, "don't flip non-feature edges to improve angles after each iteration");
     clopts.add_optional_parameter("-novalence", ARGUMENT_FLAG, &no_valence_collapse, 0, "don't collapse edges between two valence-5 vertices");
     clopts.add_optional_parameter("-nobalance", ARGUMENT_FLAG, &no_balance, 0, "don't flip edges to move valence from vertices above 6 to vertices below 6");
@@ -63,6 +65,7 @@ int main(int argc, const char** argv) {
     opts.merge_vertices = merge;
     opts.align_diagonals = !no_align;
     opts.flip_planar_input = !no_input_flip;
+    opts.remove_feature_caps = !no_caps;
     opts.flip_for_angles = !no_angle_flip;
     opts.collapse_valence5_pairs = !no_valence_collapse;
     opts.balance_valence = !no_balance;

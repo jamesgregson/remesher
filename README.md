@@ -43,12 +43,13 @@ Optional parameters:
   -curv   <Real>    [OPTIONAL] shorten edges where the surface curves so its normal turns at most this many degrees per edge (0: uniform), default: 0
   -maxrefine <Real> [OPTIONAL] curvature refinement never makes edges shorter than the target edge length divided by this, default: 10
   -stripwidth <Real> [OPTIONAL] creases closer together than this fraction of the target edge length are measured across each other: folds are dropped, near-duplicates merged (0: off), default: 0.3
-  -minfeature <Real> [OPTIONAL] drop dangling crease lines, small crease loops and small crease clusters shorter than this fraction of the target edge length (0: off), default: 1
+  -minfeature <Real> [OPTIONAL] drop dangling crease lines, and loop-free crease clusters, shorter than this fraction of the target edge length; loops are never dropped (0: off), default: 1
   -minloop <Integer> [OPTIONAL] never coarsen a closed feature or boundary loop below this many vertices (0: no limit), default: 8
   -noalign          [OPTIONAL] don't flip diagonals to follow the input's curvature, default: off
   -alignangle <Real> [OPTIONAL] flips that align diagonals with the curvature may not create angles below this (degrees), default: 30
   -merge            [OPTIONAL] merge input vertices with exactly the same coordinates before remeshing, default: off
   -noflip           [OPTIONAL] don't flip edges between coplanar input triangles before remeshing, default: off
+  -nocaps           [OPTIONAL] don't remove input caps (smallest angle < 1 deg, largest > 150) on the crease network before remeshing, default: off
   -noangleflip      [OPTIONAL] don't flip non-feature edges to improve angles after each iteration, default: off
   -novalence        [OPTIONAL] don't collapse edges between two valence-5 vertices, default: off
   -nobalance        [OPTIONAL] don't flip edges to move valence from vertices above 6 to vertices below 6, default: off
@@ -70,9 +71,11 @@ Creases the output can't resolve are filtered out of the input's features before
 - If a walk crosses an edge that bends more sharply, the crease is dropped in favour of that edge, so a crease split over a sliver becomes one line. Equal bends, as on a narrow face between two right angles, are settled by the walk's direction, so one side of a strip wins all along it.
 - A crease is dropped only if every walk agrees. Two lines that meet at a shallow angle are close only near where they meet, so they keep their full length.
 - A walk that reaches a boundary drops the crease, since the boundary is the line that is kept.
-- A closed loop of creases, such as the rim of a hole, is kept or dropped whole by the majority of its length, so it never breaks into pieces.
+- A closed loop of creases with no junction on it, such as the rim of a hole, is always kept whole. Only a hand edit removes it.
 
-Then `-minfeature` (default 1, also times the local target edge length) removes leftovers: crease lines with a free end that are shorter than that, crease loops with a shorter perimeter, and groups of connected creases, touching no boundary, that fit in a box with a shorter diagonal (a small bump). Boundaries are never removed.
+No triangle with a smallest angle under 20° gets feature edges on all three sides unless you add all three by hand. In input feature selection, if all three of such a triangle's edges would be features, one crease is dropped: the one opposite the corner with the fewest other feature edges, so the line through that corner stays connected. Boundaries and hand-added edges are never dropped. During remeshing, a collapse that would give such a triangle three feature edges is refused.
+
+Then `-minfeature` (default 1, also times the local target edge length) removes leftovers: crease lines with a free end that are shorter than that, and groups of connected creases that contain no loop, touch no boundary, and fit in a box with a shorter diagonal. Loops and boundaries are never removed.
 
 Across the sample meshes with sharp features, the two filters cut output triangles under 10° from 2159 to 304, and under 20° from 3550 to 1024. A wider `-stripwidth` (0.5) removes slightly more, but it also merges real creases about half an edge apart, such as both edges of a thin flange. They mesh acceptably as two lines and poorly as one. The viewer's input feature display uses the same filters, so the effect of these settings shows before remeshing.
 
@@ -84,8 +87,18 @@ Meshes exported one face or patch at a time (and STL files) often repeat a verte
 
 Six steps improve triangle shapes and connectivity. All are on by default:
 
+- **Input cap removal** (turn off with `-nocaps`). After the input flip, input triangles with a smallest angle under 1° and a largest over 150° (caps) that have an edge on the crease network (dihedral above `-feat`, or a boundary) are removed. A cap's normal is meaningless and makes false creases. The cap's apex is inserted into the opposite edge: the triangle across that edge is split in two at the apex, and the cap is deleted. The apex moves to the minimum of its quadric error: squared distances to the planes of the triangles around it and the split triangle, weighted by area, plus constraint planes that keep it on creases not made by caps. A removal is made only if:
+  - the apex moves at most 1% of the target edge length from those planes and creases;
+  - no triangle turns over;
+  - no new cap is made;
+  - the mesh stays manifold.
+
+  `remove_feature_caps()` in `cap_removal.h` does this on its own. On `harddrive` it removes 24 of the 90 caps that touch creases. Most of the others are rejected because the split would make a new cap, or because every triangle around the apex is also under 1°.
 - **Input flip** (turn off with `-noflip`). CAD exports often split flat faces into slivers. Before remeshing, wherever two input triangles are coplanar and form a convex quad, their shared edge is flipped to the other diagonal if that raises the smallest angle of the pair. This only changes how flat faces are split into triangles, never the shape, and gives the remesher better triangles to project onto.
-- **Angle flips after each iteration** (turn off with `-noangleflip`). Non-feature edges are flipped where that raises the smallest angle of their two triangles. An edge qualifies only if it and the new diagonal both have a dihedral angle under 20% of `-feat`. A flip is skipped if it would fold the surface or make any edge around it a feature.
+- **Angle flips after each iteration** (turn off with `-noangleflip`). Non-feature edges are flipped where that raises the smallest angle of their two triangles. A flip must also meet three conditions:
+  - the dihedral angle across the new diagonal is no larger than across the old edge;
+  - the surface moves (the distance between the two diagonals) by at most 15% of the target edge length;
+  - it doesn't fold the surface or make any edge around it a feature.
 - **Valence-5 pair collapse** (turn off with `-novalence`). Each iteration, an edge joining two ordinary (non-feature) vertices that each have five neighbours is collapsed into one six-neighbour vertex at the edge's midpoint on the surface. The collapse is skipped if a triangle would invert or tilt past `-feat`, or if any triangle around the merged vertex would get an angle under 10°. On the sample meshes it raises the share of six-neighbour vertices by 3–7 points and cuts the number of 5–5 edges by 30–100%.
 - **Valence balancing** (turn off with `-nobalance`). At the end of each iteration, wherever an ordinary vertex with fewer than six neighbours shares an edge with one that has more than six, the two other edges of their triangles that meet at the high-valence vertex are considered for flipping. Flipping either one moves a neighbour from the high-valence vertex to the low-valence one. A candidate must pass the same checks as the valence-5 collapse, and the total distance from six neighbours of the four vertices involved must go down. Of the candidates that qualify, the one whose new triangles have the largest smallest angle is flipped. On the CAD sample meshes this cuts edges between under- and over-connected vertices by about 10%. On smooth meshes like the bunny, which the valence-5 collapse already leaves very regular, it makes little difference.
 - **Valence-3 removal** (turn off with `-novalence3`). At the end of each iteration, every ordinary (non-feature) vertex with three neighbours is removed and its three triangles replaced by one. It is skipped only where that would break the mesh: when a neighbour also has only three neighbours, or the vertex is on a boundary.
@@ -118,14 +131,14 @@ The "Degenerate triangles" section highlights problem triangles in both meshes, 
 
 - **Coincident vertices**: two corners at the same position (a zero-length edge)
 - **Zero-area caps**: three distinct corners on one straight line
-- **Thin caps**: smallest angle below the threshold (default 1°) and one angle above 150°, so a corner lies almost on the opposite edge
+- **Thin caps**: smallest angle below the threshold (default 20°) and one angle above 150°, so a corner lies almost on the opposite edge
 - **Needles**: smallest angle below the threshold and no angle near 180°, so one edge is much shorter than the others
 
 Markers on the far side of the surface are drawn dimmed.
 
 The "Irregular vertices" section marks interior vertices with fewer than 6 edges (green) or more than 6 (violet), with counts for both meshes. In a regular triangle grid every vertex has 6. Both are off by default (turn them on from a view's layers button). Boundary vertices are not counted, and only markers on the visible side of the surface are drawn.
 
-With "Edit features in the input view" (in "Feature edits") checked, clicking an edge in the input view toggles it: a feature edge stops being one, and any other edge becomes one. Dragging still turns the view. Boundary edges are always features. Edits are passed to the remesher as `added_features` and `removed_features`. The feature angle and filters don't override them. Undo and Clear are next to the checkbox, and opening another mesh clears the edits.
+Clicking in the input view edits features. Dragging still turns the view. A click toggles the nearest edge (within 10 points): a feature edge stops being one, and any other edge becomes one. A shift-click removes all feature edges of the triangle under the cursor. Boundary edges are always features. Ctrl/Cmd+Z undoes an edit. A double-click still fits the view and undoes its first click's edit. Edits are passed to the remesher as `added_features` and `removed_features`, and the feature angle and filters don't override them. Opening another mesh clears them.
 
 Use "Save remeshed mesh..." to write the result as OBJ.
 

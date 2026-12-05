@@ -17,6 +17,7 @@
 #include <closest_point_on_mesh.h>
 
 #include "mesh.h"
+#include "cap_removal.h"
 #include "merge_vertices.h"
 #include "planar_flip.h"
 
@@ -58,10 +59,20 @@ constexpr double kAlignFlatAngle = 1.0 * pi / 180.0;
 // the merged vertex with all angles at least this (radians).
 constexpr double kValenceCollapseAngle = 10.0 * pi / 180.0;
 
-// Angle-improving flips only touch edges whose dihedral angle is below this
-// fraction of the feature angle, so they reshape nearly flat regions only.
-constexpr double kAngleFlipFraction = 0.2;
+// An angle-improving flip may move the surface (the distance between the
+// quad's two diagonals) by at most this fraction of the local target edge
+// length.
+constexpr double kAngleFlipDeviation = 0.15;
 
+
+// How far (as a fraction of the target edge length) removing an input cap
+// may move its apex (see remesher_options::remove_feature_caps).
+constexpr double kCapTolerance = 0.01;
+
+// Triangles with a smallest angle below this (radians) are low quality: no
+// automatic step gives one feature edges on all three sides (see
+// drop_closed_low_quality_triangles() and try_collapse()).
+constexpr double kLowQualityAngle = 20.0 * pi / 180.0;
 
 // Edges whose two triangles meet at a dihedral angle below this (radians)
 // count as nearly coplanar: collapses never turn them into features.
@@ -592,7 +603,6 @@ public:
           m_feature_threshold(std::cos(opts.feature_angle * pi / 180.0)),
           // never stricter than the feature test itself
           m_coplanar_threshold(std::cos(std::min(kCoplanarAngle, opts.feature_angle * pi / 180.0))),
-          m_angle_flip_threshold(std::cos(kAngleFlipFraction * opts.feature_angle * pi / 180.0)),
           m_closest_point_search_radius(2.0 * opts.target_edge_length) {
         build_mesh(coords, tris);
         label_features(edits);
@@ -780,10 +790,10 @@ private:
         }
 
         // A closed loop of creases with no junction or line end on it (the
-        // rim of a hole, say) is kept or dropped whole, by the majority of
-        // its length: where it is about w from another line, tiny
-        // differences can split the per-edge decisions, and the pieces
-        // left would be worse than either.
+        // rim of a hole, say) is always kept whole: removing a loop changes
+        // what the mesh is, so only the user may (removed_features). Not
+        // the three edges of a single triangle, though: those are judged
+        // edge by edge like any other creases.
         {
             std::map<int, std::vector<size_t>> at;  // vertex id -> creases
             for (size_t i = 0; i < creases.size(); i++) {
@@ -818,17 +828,16 @@ private:
                 }
                 if (!closed || at[start->id()].size() != 2 || boundary_degree(start) != 0)
                     continue;
-                double kept_length = 0.0, length = 0.0;
+                if (loop.size() == 3 && is_triangle_loop(creases[loop[0]].a, creases[loop[0]].b,
+                                                         creases[loop[1]].a == creases[loop[0]].a ||
+                                                                 creases[loop[1]].a == creases[loop[0]].b
+                                                             ? creases[loop[1]].b
+                                                             : creases[loop[1]].a))
+                    continue;
                 for (size_t i : loop) {
-                    const double l = (creases[i].b->pos() - creases[i].a->pos()).length();
-                    length += l;
-                    kept_length += keep[i] ? l : 0.0;
-                }
-                const bool whole = 2.0 * kept_length >= length;
-                for (size_t i : loop) {
-                    if (whole && !keep[i])
+                    if (!keep[i])
                         sides[i] = {unit_normal(creases[i].t), unit_normal(creases[i].n)};
-                    keep[i] = whole;
+                    keep[i] = true;
                 }
             }
         }
@@ -847,10 +856,90 @@ private:
             if (a && b && m_mesh.tri_for_edge(a, b) && m_mesh.tri_for_edge(b, a))
                 kept.emplace_back(a, b);
         }
+        drop_closed_low_quality_triangles(kept, forced);
         if (m_opts.min_feature_length > 0.0)
             drop_short_creases(kept, forced);
         for (auto& e : kept)
             m_mesh.mark_as_feature(e.first, e.second);
+        m_forced = std::move(forced);
+    }
+
+    // Keeps low-quality triangles (smallest angle below kLowQualityAngle)
+    // from having all three edges as features: for each one that does, the
+    // crease (in creases; not a boundary, not in keep, the user's
+    // additions) opposite the corner with the fewest other feature edges is
+    // dropped, so the line through that corner stays connected. Thinnest
+    // triangles first. Triangles whose three feature edges are all
+    // boundaries or the user's keep all three.
+    void drop_closed_low_quality_triangles(std::vector<std::pair<vertex*, vertex*>>& creases,
+                                           const std::set<std::pair<int, int>>& keep) const {
+        using key = std::pair<int, int>;
+        auto key_of = [](const vertex* a, const vertex* b) {
+            return key(std::min(a->id(), b->id()), std::max(a->id(), b->id()));
+        };
+        std::set<key> alive;
+        for (auto& e : creases) alive.insert(key_of(e.first, e.second));
+        auto is_boundary = [&](const vertex* a, const vertex* b) {
+            return !m_mesh.tri_for_edge(a, b) || !m_mesh.tri_for_edge(b, a);
+        };
+        auto is_feature = [&](const vertex* a, const vertex* b) {
+            return is_boundary(a, b) || alive.count(key_of(a, b)) != 0;
+        };
+        // feature edges at v other than to u and w
+        auto others = [&](const vertex* v, const vertex* u, const vertex* w) {
+            std::set<const vertex*> seen;
+            int n = 0;
+            for (const triangle* t : v->triangles())
+                for (int k = 0; k < 3; k++) {
+                    const vertex* x = t->vtx(k);
+                    if (x == v || x == u || x == w || !seen.insert(x).second)
+                        continue;
+                    n += is_feature(v, x) ? 1 : 0;
+                }
+            return n;
+        };
+
+        std::vector<std::pair<double, const triangle*>> thin;
+        for (auto& kv : m_mesh.triangles()) {
+            const double m = min_component(kv.second->angles());
+            if (m < kLowQualityAngle)
+                thin.emplace_back(m, kv.second);
+        }
+        std::sort(thin.begin(), thin.end(), [](const auto& x, const auto& y) {
+            return x.first < y.first || (x.first == y.first && x.second->id() < y.second->id());
+        });
+        for (const auto& [angle, t] : thin) {
+            const vertex* v[3] = {t->vtx(0), t->vtx(1), t->vtx(2)};
+            if (!is_feature(v[0], v[1]) || !is_feature(v[1], v[2]) || !is_feature(v[2], v[0]))
+                continue;
+            int best = -1, best_others = 0;
+            for (int k = 0; k < 3; k++) {
+                // the edge opposite corner k
+                const vertex *u = v[(k + 1) % 3], *w = v[(k + 2) % 3];
+                const key e = key_of(u, w);
+                if (is_boundary(u, w) || keep.count(e) || !alive.count(e))
+                    continue;
+                const int n = others(v[k], u, w);
+                if (best < 0 || n < best_others) {
+                    best = k;
+                    best_others = n;
+                }
+            }
+            if (best >= 0)
+                alive.erase(key_of(v[(best + 1) % 3], v[(best + 2) % 3]));
+        }
+        std::vector<std::pair<vertex*, vertex*>> out;
+        for (auto& e : creases)
+            if (alive.count(key_of(e.first, e.second)))
+                out.push_back(e);
+        creases.swap(out);
+    }
+
+    // whether a, b and c are the corners of one triangle of the mesh
+    bool is_triangle_loop(const vertex* a, const vertex* b, const vertex* c) const {
+        const triangle* t = m_mesh.tri_for_edge(a, b);
+        const triangle* u = m_mesh.tri_for_edge(b, a);
+        return (t && t->has_vertex(c)) || (u && u->has_vertex(c));
     }
 
     // the number of boundary edges at v, each found in its only triangle
@@ -893,8 +982,9 @@ private:
     // The surface on one side of crease (a, b), found by walking a
     // straight line across the surface (unfolded over each edge crossed)
     // from the point at fraction f along the crease, perpendicular to it,
-    // into triangle t, for a distance w. A triangle with no area has no width, so the walk
-    // crosses it through its longest other edge without moving.
+    // into triangle t, for a distance w. A triangle with no area has no
+    // width, so the walk crosses it through its longest other edge without
+    // moving.
     struct strip_side {
         vec3d normal;            // of the triangle the walk ends in
         bool boundary = false;   // the walk ran into a boundary
@@ -1031,9 +1121,9 @@ private:
 
     // Removes from creases (edges as vertex pairs; boundaries are not in it)
     // what is shorter than min_feature_length times the local target: whole
-    // groups of connected creases that touch no boundary and fit in a box
-    // with a diagonal that short (a small bump, a tiny loop), and chains that end in a free end or close on themselves
-    // without meeting another feature. Removing a spur can turn a junction
+    // groups of connected creases that contain no loop, touch no boundary
+    // and fit in a box with a diagonal that short, and chains that end in a
+    // free end. Loops are never removed. Removing a spur can turn a junction
     // into a free end or a chain point, so this repeats until nothing
     // changes.
     // Edges in keep (vertex id pairs, smaller first) are never removed, nor
@@ -1090,10 +1180,19 @@ private:
                             stack.push_back(u->id());
                 }
                 bool kept_by_user = false;
-                for (int id : members)
+                size_t ends = 0;  // twice the number of edges
+                for (int id : members) {
+                    ends += nbrs[id].size();
                     for (const vertex* u : nbrs[id])
                         kept_by_user |= keep.count(edge_key(m_mesh.find_vertex(id), u)) > 0;
-                if (touches_boundary || kept_by_user ||
+                }
+                // a group with as many edges as vertices contains a loop,
+                // unless it is just the three edges of one triangle
+                const bool triangle = members.size() == 3 && ends == 6 &&
+                                      is_triangle_loop(m_mesh.find_vertex(members[0]), m_mesh.find_vertex(members[1]),
+                                                       m_mesh.find_vertex(members[2]));
+                const bool has_loop = ends / 2 >= members.size() && !triangle;
+                if (touches_boundary || kept_by_user || has_loop ||
                     (hi - lo).length() >= m_opts.min_feature_length * target_size(m_mesh.find_vertex(kv.first)->pos()))
                     continue;
                 for (int id : members)
@@ -1133,9 +1232,10 @@ private:
                     prev = cur;
                     cur = next;
                 }
-                // from a chain point only a whole loop counts: a walk in one
-                // direction would measure part of a longer line
-                if (d0 == 2 && !closed)
+                // only chains with a free end: from a chain point a walk in
+                // one direction measures part of a longer line, and closed
+                // loops are never removed
+                if (d0 != 1 || closed)
                     continue;
                 if (length >= m_opts.min_feature_length * target_size(start->pos()))
                     continue;
@@ -1961,12 +2061,13 @@ private:
         return update_mesh_guarded({t0, t1}, {a, d, c, b, c, d});
     }
 
-    // Flips nearly flat edges (dihedral below kAngleFlipFraction of the
-    // feature angle, before and after) where that raises the smallest angle
-    // of the two triangles, repeating until no flip helps (or a pass limit
-    // is reached). A flip is skipped if it would fold the surface or push
-    // any edge of the quad past the feature angle: flips may tidy the
-    // triangulation but never create a crease.
+    // Flips non-feature edges where that raises the smallest angle of the two
+    // triangles, does not raise the dihedral angle between them, and moves
+    // the surface by at most kAngleFlipDeviation of the target edge length,
+    // repeating until no flip helps (or a pass limit is reached). A flip is
+    // skipped if it would fold the surface or push any edge of the quad past
+    // the feature angle: flips may tidy the triangulation but never create
+    // a crease.
     // Flips every non-feature edge whose quad's other diagonal follows the
     // input's curvature clearly better (see kAlignTolerance), unless that
     // would fold the surface, create a feature edge or leave a triangle with
@@ -2060,14 +2161,23 @@ private:
             m_mesh.tri_for_edge(d, c))
             return false;
 
-        // only nearly flat edges, and only to a nearly flat diagonal
-        if (!within_flip_angle(triangle_normal(a->pos(), b->pos(), c->pos()),
-                               triangle_normal(b->pos(), a->pos(), d->pos())) ||
-            !within_flip_angle(triangle_normal(a->pos(), d->pos(), c->pos()),
-                               triangle_normal(b->pos(), c->pos(), d->pos())))
+        const vec3d &pa = a->pos(), &pb = b->pos(), &pc = c->pos(), &pd = d->pos();
+
+        // the dihedral angle across the new diagonal may not exceed the one
+        // across the old edge (a triangle with no area bends by any amount)
+        vec3d n0 = triangle_normal(pa, pb, pc), n1 = triangle_normal(pb, pa, pd);
+        vec3d m0 = triangle_normal(pa, pd, pc), m1 = triangle_normal(pb, pc, pd);
+        if (m0.normalize() <= 0.0 || m1.normalize() <= 0.0)
+            return false;
+        const double cos_before = n0.normalize() > 0.0 && n1.normalize() > 0.0 ? n0.dot(n1) : -1.0;
+        if (m0.dot(m1) < cos_before)
             return false;
 
-        const vec3d &pa = a->pos(), &pb = b->pos(), &pc = c->pos(), &pd = d->pos();
+        // the surface moves by the distance between the two diagonals
+        vec3d across = (pb - pa).cross(pd - pc);
+        const double moved = across.normalize() > 0.0 ? std::abs((pc - pa).dot(across)) : 0.0;
+        if (moved > kAngleFlipDeviation * target_size((pa + pb + pc + pd) * 0.25))
+            return false;
         const double before = std::min(min_triangle_angle(pa, pb, pc), min_triangle_angle(pb, pa, pd));
         const double after = std::min(min_triangle_angle(pa, pd, pc), min_triangle_angle(pb, pc, pd));
         if (!(after > before + kMinFlipGain))
@@ -2078,14 +2188,6 @@ private:
         if (!flip_keeps_shape(a, b, c, d, false))
             return false;
         return update_mesh_guarded({t0, t1}, {a, d, c, b, c, d});
-    }
-
-    // True if triangles with normals n0 and n1 meet at a dihedral angle
-    // below kAngleFlipFraction of the feature angle.
-    bool within_flip_angle(vec3d n0, vec3d n1) const {
-        if (n0.normalize() <= 0.0 || n1.normalize() <= 0.0)
-            return false;
-        return n0.dot(n1) >= m_angle_flip_threshold;
     }
 
     // How much better diagonal (c,d) follows the input's curvature than
@@ -2312,6 +2414,30 @@ private:
         if (new_min < kMinCollapseAngle && new_min < old_min)
             return;
 
+        // no low-quality triangle may come out with feature edges on all
+        // three sides, unless the user added all three
+        {
+            auto feature_after = [&](const vertex* x, const vertex* y) {
+                if (m_mesh.edge_is_feature(x, y))
+                    return true;
+                for (const auto& f : newfeatures)
+                    if ((f.first == x && f.second == y) || (f.first == y && f.second == x))
+                        return true;
+                return false;
+            };
+            auto forced = [&](const vertex* x, const vertex* y) {
+                return m_forced.count({std::min(x->id(), y->id()), std::max(x->id(), y->id())}) != 0;
+            };
+            for (size_t i = 0; i + 2 < addtrivtx.size(); i += 3) {
+                const vertex *x = addtrivtx[i], *y = addtrivtx[i + 1], *z = addtrivtx[i + 2];
+                if (min_triangle_angle(x->pos(), y->pos(), z->pos()) >= kLowQualityAngle)
+                    continue;
+                if (feature_after(x, y) && feature_after(y, z) && feature_after(z, x) &&
+                    !(forced(x, y) && forced(y, z) && forced(z, x)))
+                    return;
+            }
+        }
+
         if (update_mesh_guarded(rmtri, addtrivtx)) {
             m_mesh.remove_vertex(b);
             if (loop >= 0)
@@ -2330,7 +2456,6 @@ private:
     bool                                      m_features_only;
     double                                    m_feature_threshold;
     double                                    m_coplanar_threshold;
-    double                                    m_angle_flip_threshold;  // cos of the dihedral limit
     double                                    m_closest_point_search_radius;
     geom::closest_point_on_mesh<double, vec3d> m_proj;
     input_surface                             m_surface;
@@ -2341,6 +2466,8 @@ private:
     // label_features(): for each crease kept, keyed (a, b) with a->b in the
     // triangle on the first side, the normals of the surface on its sides
     std::map<std::pair<int, int>, std::pair<vec3d, vec3d>> m_crease_normals;
+    // the user's added feature edges, as (min, max) vertex ids
+    std::set<std::pair<int, int>> m_forced;
     std::unordered_set<int>                   m_feature_features;  // ids; see build_feature_lines()
     std::unordered_set<int>                   m_junctions;         // ids of input junctions
     std::unordered_map<int, int>              m_loop_of;           // vertex id -> feature loop
@@ -2411,6 +2538,9 @@ void preprocess(const remesher_options& options, const std::vector<double>& coor
     // an edge the user made a feature must survive to be one
     if (options.flip_planar_input)
         flip_planar_edges(in_coords, in_tris, &edits.added);
+    if (options.remove_feature_caps)
+        remove_feature_caps(in_coords, in_tris, options.feature_angle, kCapTolerance * options.target_edge_length,
+                            &edits.added);
 }
 
 }  // namespace

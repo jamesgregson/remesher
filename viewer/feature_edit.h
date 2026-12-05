@@ -42,6 +42,7 @@ public:
         float edge_distance = std::numeric_limits<float>::infinity();
         int vertex = -1;
         float vertex_distance = std::numeric_limits<float>::infinity();
+        int corners[3] = {-1, -1, -1};  // the triangle under the point (canonical)
     };
     pick pick_at(float x, float y, const projector& project) const;
 

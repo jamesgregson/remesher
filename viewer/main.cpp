@@ -125,6 +125,7 @@ struct params {
     bool align_diagonals = true;
     float align_min_angle = 30.f;
     bool flip_planar_input = true;
+    bool remove_feature_caps = true;
     bool flip_for_angles = true;
     bool collapse_valence5_pairs = true;
     bool balance_valence = true;
@@ -163,7 +164,7 @@ struct app_state {
     // removed_features
     std::set<edge_key> added_features, removed_features;
     std::vector<std::pair<std::set<edge_key>, std::set<edge_key>>> edit_history;  // for Undo
-    bool edit_features = false;  // clicks in the input view toggle feature edges
+    bool last_click_edited = false;  // the last click in the input view made an edit
     std::set<edge_key> input_features;  // as found with the edits, for picking
     feature_editor editor;
 
@@ -184,7 +185,7 @@ struct app_state {
     bool ui_dirty = true;
 
     // degenerate triangle highlighting
-    float thin_angle = 1.f;  // degrees; smaller minimum angles count as caps/needles
+    float thin_angle = 20.f;  // degrees; smaller minimum angles count as caps/needles
     degeneracy_report input_degeneracies, output_degeneracies;
     bool degeneracies_dirty = false;  // also covers the valence highlights
     valence_report input_valence, output_valence;
@@ -246,6 +247,7 @@ trimesh::remesher_options make_options(const app_state& st) {
     o.align_diagonals = st.p.align_diagonals;
     o.align_min_angle = st.p.align_min_angle;
     o.flip_planar_input = st.p.flip_planar_input;
+    o.remove_feature_caps = st.p.remove_feature_caps;
     o.flip_for_angles = st.p.flip_for_angles;
     o.collapse_valence5_pairs = st.p.collapse_valence5_pairs;
     o.balance_valence = st.p.balance_valence;
@@ -293,10 +295,12 @@ void set_feature(app_state& st, const edge_key& e, bool add) {
     doo.insert(e);
 }
 
-// A click at pos in the input's view (rectangle pane) while editing
-// features toggles the edge nearest to it: a feature edge stops being one,
-// any other edge becomes one. Returns a message to show, if any.
-std::string edit_click(app_state& st, slikui::Vec2 pos, slikui::Rect pane) {
+// A click at pos in the input's view (rectangle pane). A plain click toggles
+// the edge nearest to it (within kEdgeReach): a feature edge stops being
+// one, any other edge becomes one. A shift-click removes the feature edges
+// of the triangle under it (boundary edges stay). Returns a message to
+// show, if any.
+std::string edit_click(app_state& st, slikui::Vec2 pos, slikui::Rect pane, bool shift) {
     if (!st.input || pane.w <= 0 || pane.h <= 0) return {};
     if (!st.editor.built_for(st.input.get(), st.p.merge_vertices))
         st.editor.build(*st.input, st.box.center, st.p.merge_vertices);
@@ -315,7 +319,26 @@ std::string edit_click(app_state& st, slikui::Vec2 pos, slikui::Rect pane) {
     };
     const feature_editor::pick hit = st.editor.pick_at(pos.x, pos.y, project);
     constexpr float kEdgeReach = 10.f;  // points
-    if (!hit.hit || hit.edge_distance > kEdgeReach) return {};
+    if (!hit.hit) return {};
+    if (shift) {
+        std::vector<edge_key> remove;
+        bool boundary = false;
+        for (int k = 0; k < 3; k++) {
+            const edge_key e = make_edge_key(hit.corners[k], hit.corners[(k + 1) % 3]);
+            if (!st.input_features.count(e)) continue;
+            if (st.editor.is_boundary(e))
+                boundary = true;
+            else
+                remove.push_back(e);
+        }
+        if (remove.empty()) return boundary ? "Boundary edges are always features" : "";
+        st.edit_history.emplace_back(st.added_features, st.removed_features);
+        for (const edge_key& e : remove) set_feature(st, e, false);
+        st.features_dirty = true;
+        st.ui_dirty = true;
+        return {};
+    }
+    if (hit.edge_distance > kEdgeReach) return {};
     if (st.editor.is_boundary(hit.edge)) return "Boundary edges are always features";
     st.edit_history.emplace_back(st.added_features, st.removed_features);
     set_feature(st, hit.edge, st.input_features.count(hit.edge) == 0);
@@ -489,7 +512,8 @@ public:
     slikui::Widget* overlay_button[2] = {};
     // a left click (press and release without dragging) on the input's
     // view: the point and that view's rectangle
-    std::function<void(slikui::Vec2, slikui::Rect)> on_input_click;
+    std::function<void(slikui::Vec2, slikui::Rect, bool)> on_input_click;  // point, pane, shift held
+    std::function<void()> on_double_click;
     slikui::Rect scene;  // the 3D area, in logical pixels
 
     slikui::Size measure(const slikui::Constraints& c) override { return c.clamp({960.f, 640.f}); }
@@ -537,6 +561,7 @@ public:
         case T::MousePress:
             if (!st || !scene.contains(e.pos) || drag_button_ >= 0) return false;
             if (e.button == slikui::MouseLeft && e.clicks == 2) {
+                if (on_double_click) on_double_click();
                 // double click: fit the mesh to its pane, keeping the orientation
                 const mesh_data* m = st->input ? st->input.get() : &st->output;
                 const float w = st->mode == view_mode::compare ? scene.w * 0.5f : scene.w;
@@ -582,7 +607,7 @@ public:
             if (!moved_ && e.button == slikui::MouseLeft && on_input_click && st && st->mode != view_mode::output) {
                 slikui::Rect pane = scene;
                 if (st->mode == view_mode::compare) pane.w *= 0.5f;
-                if (pane.contains(press_pos_)) on_input_click(press_pos_, pane);
+                if (pane.contains(press_pos_)) on_input_click(press_pos_, pane, e.shift());
             }
             return true;
         case T::Scroll:
@@ -711,9 +736,6 @@ struct ui_refs {
     slikui::Row* degeneracy_rows[kDegeneracyKinds] = {};
     slikui::Label* degeneracy_focus = nullptr;
     slikui::Label* valence_counts[2] = {};
-    slikui::Label* edit_status = nullptr;
-    slikui::Button* edit_undo = nullptr;
-    slikui::Button* edit_clear = nullptr;
 };
 
 void update_ui(app_state& st, ui_refs& ui) {
@@ -755,14 +777,6 @@ void update_ui(app_state& st, ui_refs& ui) {
                                        (have_output ? with_commas(count(st.output_valence)) : std::string("-")));
     }
 
-    {
-        std::string text = std::to_string(st.added_features.size()) + " edges added, " +
-                           std::to_string(st.removed_features.size()) + " removed";
-        if (st.edit_features) text += "\nClick an edge to make it a feature or not.";
-        ui.edit_status->set_text(text);
-        ui.edit_undo->enabled = !st.edit_history.empty();
-        ui.edit_clear->enabled = !st.added_features.empty() || !st.removed_features.empty();
-    }
 
     if (running) {
         const int i = st.job->iteration(), n = st.job->total();
@@ -974,9 +988,9 @@ int main(int argc, char** argv) {
                          st.features_dirty = true;
                          mark_dirty(st, now);
                      })
-        .set_tooltip("Dangling crease lines and small crease loops shorter than\n"
-                     "this many edge lengths are dropped. Boundaries are kept.\n"
-                     "0: off.");
+        .set_tooltip("Dangling crease lines shorter than this many edge\n"
+                     "lengths are dropped. Loops and boundaries are never\n"
+                     "dropped (remove a loop by hand). 0: off.");
     add_param_slider(sec_params, "Iterations", 1.f, 40.f, float(st.p.iterations), "%.0f", [&](float v) {
         st.p.iterations = int(v + 0.5f);
         mark_dirty(st, now);
@@ -1053,6 +1067,16 @@ int main(int argc, char** argv) {
         .set_tooltip("Before remeshing, flip edges between flat input triangles\n"
                      "where that raises the smallest angle. Removes slivers on\n"
                      "planar faces without changing the shape.");
+    sec_params.add<slikui::Checkbox>("Remove input caps on creases", st.p.remove_feature_caps)
+        .on_change([&](bool v) {
+            st.p.remove_feature_caps = v;
+            st.features_dirty = true;
+            mark_dirty(st, now);
+        })
+        .set_tooltip("Before remeshing, remove input triangles with a smallest\n"
+                     "angle under 1 degree and a largest over 150 that touch a\n"
+                     "crease. Each apex is inserted into the opposite edge and\n"
+                     "moved by at most 1% of the edge length.");
     sec_params.add<slikui::Checkbox>("Flip edges for angles", st.p.flip_for_angles)
         .on_change([&](bool v) {
             st.p.flip_for_angles = v;
@@ -1118,40 +1142,6 @@ int main(int argc, char** argv) {
     ui.progress = &sec_params.add<slikui::ProgressBar>();
     ui.status = &sec_params.add<slikui::Label>("");
     ui.status->set_color(ctx.theme().text_dim);
-
-    // Feature edits
-    auto& sec_edit = acc.add_section("Feature edits", true);
-    sec_edit.set_gap(8);
-    sec_edit.add<slikui::Checkbox>("Edit features in the input view", st.edit_features)
-        .on_change([&](bool v) {
-            st.edit_features = v;
-            st.ui_dirty = true;
-        })
-        .set_tooltip("A click on an edge in the input view toggles whether\n"
-                     "it is a feature (dragging still turns the view). Edits are kept until\n"
-                     "another mesh is opened, and the remesher treats them as\n"
-                     "decided: the feature angle and filters don't change them.");
-    ui.edit_status = &sec_edit.add<slikui::Label>("");
-    ui.edit_status->set_color(ctx.theme().text_dim);
-    auto& edit_row = sec_edit.add<slikui::Row>();
-    edit_row.set_gap(8);
-    ui.edit_undo = &edit_row.add<slikui::Button>("Undo");
-    ui.edit_undo->on_click([&] {
-        if (st.edit_history.empty()) return;
-        st.added_features = st.edit_history.back().first;
-        st.removed_features = st.edit_history.back().second;
-        st.edit_history.pop_back();
-        st.features_dirty = true;
-        mark_dirty(st, now);
-    });
-    ui.edit_clear = &edit_row.add<slikui::Button>("Clear");
-    ui.edit_clear->on_click([&] {
-        st.edit_history.emplace_back(st.added_features, st.removed_features);
-        st.added_features.clear();
-        st.removed_features.clear();
-        st.features_dirty = true;
-        mark_dirty(st, now);
-    });
 
     // Display
     auto& sec_view = acc.add_section("Display", true);
@@ -1277,14 +1267,29 @@ int main(int argc, char** argv) {
         b.on_click([&ctx, &st, &b, v] { open_overlay_popover(ctx, st, v, b); });
         root.overlay_button[v] = &b;
     }
-    root.on_input_click = [&](slikui::Vec2 pos, slikui::Rect pane) {
-        if (!st.edit_features) return;
-        const size_t edits = st.edit_history.size();
-        const std::string msg = edit_click(st, pos, pane);
-        if (!msg.empty()) toast(msg);
-        if (st.edit_history.size() != edits) mark_dirty(st, now);
+    auto undo_edit = [&] {
+        if (st.edit_history.empty()) return;
+        st.added_features = st.edit_history.back().first;
+        st.removed_features = st.edit_history.back().second;
+        st.edit_history.pop_back();
+        st.features_dirty = true;
+        mark_dirty(st, now);
     };
-    root.hint = &add_overlay(root, "drag: rotate  |  right-drag or scroll: zoom  |  middle-drag or shift-drag: pan  |  double-click: fit", nullptr);
+    root.on_input_click = [&](slikui::Vec2 pos, slikui::Rect pane, bool shift) {
+        const size_t edits = st.edit_history.size();
+        const std::string msg = edit_click(st, pos, pane, shift);
+        if (!msg.empty()) toast(msg);
+        st.last_click_edited = st.edit_history.size() != edits;
+        if (st.last_click_edited) mark_dirty(st, now);
+    };
+    // a double click fits the view; its first click's edit is undone
+    root.on_double_click = [&] {
+        if (st.last_click_edited) undo_edit();
+        st.last_click_edited = false;
+    };
+    for (unsigned mod : {unsigned(slikui::ModCtrl), unsigned(slikui::ModSuper)})
+        ctx.add_shortcut(slikui::Key::Z, mod, undo_edit);
+    root.hint = &add_overlay(root, "drag: rotate  |  right-drag or scroll: zoom  |  middle-drag or shift-drag: pan  |  double-click: fit  |  input: click toggles an edge, shift-click clears a triangle  |  Ctrl/Cmd+Z: undo", nullptr);
 
     // Ctrl+R / Cmd+R remeshes now
     for (unsigned mod : {unsigned(slikui::ModCtrl), unsigned(slikui::ModSuper)}) {

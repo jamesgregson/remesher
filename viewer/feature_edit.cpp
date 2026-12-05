@@ -102,6 +102,7 @@ feature_editor::pick feature_editor::pick_at(float x, float y, const projector& 
     }
     if (best < 0) return out;
     out.hit = true;
+    for (int k = 0; k < 3; k++) out.corners[k] = tris_[size_t(best) + size_t(k)];
 
     // the nearest corner, and the nearest edge at a corner
     for (int k = 0; k < 3; k++) {

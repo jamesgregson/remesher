@@ -22,9 +22,11 @@ target_include_directories(utilities SYSTEM INTERFACE ${CMAKE_SOURCE_DIR}/third_
 add_library(remesher_lib STATIC
   src/mesh.cpp
   src/obj_io.cpp
+  src/cap_removal.cpp
   src/merge_vertices.cpp
   src/planar_flip.cpp
   src/remesher.cpp
+  include/cap_removal.h
   include/mesh.h
   include/merge_vertices.h
   include/obj_io.h

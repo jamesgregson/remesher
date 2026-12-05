@@ -29,15 +29,16 @@ struct remesher_options {
     // sliver stays one line. A crease is dropped only if all its walks
     // agree, so lines meeting at a shallow angle keep their length. A walk
     // reaching a boundary drops the crease (the boundary is the line kept).
-    // Closed crease loops (hole rims) are kept or dropped whole, by the
-    // majority of their length. 0 disables.
+    // Closed crease loops with no junction on them (hole rims) are always
+    // kept whole; only removed_features removes them. 0 disables.
     double feature_strip_width = 0.3;
 
     // Creases (not boundaries) smaller than min_feature_length times the
     // local target edge length are dropped: lines with a free end shorter
-    // than that (spurs, short pieces), loops with a shorter perimeter, and
-    // groups of connected creases touching no boundary that fit in a box
-    // with a shorter diagonal (a small bump). 0 disables.
+    // than that (spurs, short pieces), and groups of connected creases that
+    // contain no loop, touch no boundary and fit in a box with a shorter
+    // diagonal. Loops are never dropped; only removed_features removes
+    // them. 0 disables.
     double min_feature_length = 1.0;
 
     // Edits to the features found automatically, each a list of edges as
@@ -100,10 +101,19 @@ struct remesher_options {
     // projection and feature detection start from better triangles.
     bool flip_planar_input = true;
 
-    // After each iteration, flip nearly flat edges (dihedral angle below 20%
-    // of feature_angle, before and after the flip) where that raises the
-    // smallest angle of the two adjacent triangles, as long as no edge
-    // around them would become a feature.
+    // Before remeshing (after the planar flips), remove input caps that
+    // touch the crease network: triangles with a smallest angle below 1
+    // degree and a largest above 150, whose meaningless normals make false
+    // creases. Each cap's apex is inserted into the opposite edge and moved
+    // to its quadric-error minimum, by at most 1% of target_edge_length
+    // (see remove_feature_caps()).
+    bool remove_feature_caps = true;
+
+    // After each iteration, flip non-feature edges where that raises the
+    // smallest angle of the two adjacent triangles, does not raise the
+    // dihedral angle between them, and moves the surface (the distance
+    // between the two diagonals) by at most 15% of the target edge length,
+    // as long as no edge around them would become a feature.
     bool flip_for_angles = true;
 
     // Each iteration, collapse edges between two valence-5 vertices into a

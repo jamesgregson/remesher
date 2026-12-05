@@ -390,6 +390,7 @@ void test_remove_valence4() {
     opts.target_edge_length = 0.02;  // 2% of the model's size
     opts.feature_angle = 180.0;
     opts.align_diagonals = false;  // its flips trade valence for alignment
+    opts.flip_for_angles = false;  // leaves none for the removal pass to find
     const auto count_interior_valence4 = [](const tri_mesh& m) {
         std::vector<int> valence(m.coords.size() / 3, 0);
         std::map<std::pair<int, int>, int> edge_uses;
@@ -662,20 +663,41 @@ void test_thin_features() {
     opts.feature_angle = 30.0;
     opts.min_feature_length = 0.0;
     opts.feature_strip_width = 0.0;
-    CHECK(count_features(opts, sliver) == boundary + 3);
+    opts.remove_feature_caps = false;
+    // Its three edges are creases, but a low-quality triangle (smallest
+    // angle under 20 degrees) never gets all three automatically: one goes.
+    CHECK(count_features(opts, sliver) == boundary + 2);
+    // the two left form a line the strip filter drops
     opts.feature_strip_width = 0.3;
+    CHECK(count_features(opts, sliver) <= boundary + 2);
+    // the user may add all three
+    opts.feature_strip_width = 0.0;
+    opts.added_features = {int(v), 2 * 7 + 2, int(v), 2 * 7 + 3, 2 * 7 + 2, 2 * 7 + 3};
+    CHECK(count_features(opts, sliver) == boundary + 3);
+    opts.added_features.clear();
+    // and remove them
+    opts.removed_features = {int(v), 2 * 7 + 2, int(v), 2 * 7 + 3, 2 * 7 + 2, 2 * 7 + 3};
     CHECK(count_features(opts, sliver) == boundary);
+    opts.removed_features.clear();
+    // the sliver is also a cap (smallest angle under 1 degree, largest over
+    // 150): removing it before detection leaves no crease either
+    opts.feature_strip_width = 0.0;
+    opts.remove_feature_caps = true;
+    CHECK(count_features(opts, sliver) == boundary);
+    opts.remove_feature_caps = false;
 
     // A bump: one vertex of a fine grid lifted, creasing the triangles
-    // around it, a cluster of short creases with junctions.
+    // around it, a cluster of short creases containing loops. Loops are
+    // never dropped by min_feature_length.
     tri_mesh bump = make_grid(20, 0.1);
     bump.coords[3 * (10 * 21 + 10) + 2] = 0.05;
     opts.feature_angle = 20.0;
     opts.feature_strip_width = 0.0;
     const size_t bump_boundary = 4 * 20;
-    CHECK(count_features(opts, bump) > bump_boundary);
+    const size_t bump_features = count_features(opts, bump);
+    CHECK(bump_features > bump_boundary);
     opts.min_feature_length = 1.0;
-    CHECK(count_features(opts, bump) == bump_boundary);
+    CHECK(count_features(opts, bump) == bump_features);
 
     // the cube keeps its 12 edges with both filters on
     opts = remesher_options();
