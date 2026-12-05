@@ -122,7 +122,7 @@ struct params {
     int iterations = 10;
     bool detect_features = true;
     bool curvature_refinement = false;
-    bool multithreading = false;
+    bool multithreading = true;
     float curvature_angle = 22.5f;  // degrees, with curvature_refinement
     float max_refinement = 5.f;  // target edge / shortest edge
     int min_loop_vertices = 8;
@@ -144,6 +144,8 @@ struct params {
     bool remove_valence4 = true;
     bool tracked_projection = true;
     bool remove_valence3 = true;
+    bool improve_feature_fans = true;
+    bool protect_feature_ends = true;
 };
 
 // What is drawn over one view's mesh.
@@ -307,6 +309,8 @@ trimesh::remesher_options make_options(const app_state& st) {
     o.remove_valence4 = st.p.remove_valence4;
     o.tracked_projection = st.p.tracked_projection;
     o.remove_valence3 = st.p.remove_valence3;
+    o.improve_feature_fans = st.p.improve_feature_fans;
+    o.protect_feature_ends = st.p.protect_feature_ends;
     return o;
 }
 
@@ -1013,14 +1017,33 @@ void update_ui(app_state& st, ui_refs& ui) {
     ui.histogram->set_x_range(0.f, 60.f).set_y_range(0.f, ymax * 1.1f);
 }
 
-slikui::Slider& add_param_slider(slikui::Container& col, const char* label, float min, float max, float value,
+// What the Reset button runs after setting the parameters back to their
+// defaults: each puts one widget back in step with the value it edits,
+// firing its on_change so whatever depends on it (enabled sliders, a new
+// remesh) follows.
+std::vector<std::function<void()>>& widget_resets() {
+    static std::vector<std::function<void()>> resets;
+    return resets;
+}
+
+// A slider editing value (float or int).
+template <class T>
+slikui::Slider& add_param_slider(slikui::Container& col, const char* label, float min, float max, T& value,
                                  const char* fmt, std::function<void(float)> on_change) {
     auto& s = col.add<slikui::Slider>(min, max);
     s.set_label(label);
     s.set_format(fmt);
-    s.set_value(value, false);
+    s.set_value(float(value), false);
     s.on_change(std::move(on_change));
+    widget_resets().push_back([&s, &value] { s.set_value(float(value), true); });
     return s;
+}
+
+// A checkbox editing value.
+slikui::Checkbox& add_param_checkbox(slikui::Container& col, const char* label, bool& value) {
+    auto& c = col.add<slikui::Checkbox>(label, value);
+    widget_resets().push_back([&c, &value] { c.set_checked(value, true); });
+    return c;
 }
 
 struct cli_args {
@@ -1165,18 +1188,18 @@ int main(int argc, char** argv) {
     // selects the features again; the hand edits are applied again.
     auto& sec_select = acc.add_section("Feature selection", true);
     sec_select.set_gap(8);
-    ui.merge = &sec_select.add<slikui::Checkbox>("Merge coincident vertices", st.p.merge_vertices);
+    ui.merge = &add_param_checkbox(sec_select, "Merge coincident vertices", st.p.merge_vertices);
     ui.merge->on_change([&](bool v) { st.p.merge_vertices = v; });
     ui.merge->set_tooltip("Merge input vertices at exactly the same position,\n"
                           "joining patches exported separately so their seams\n"
                           "are not treated as boundaries.");
-    sec_select.add<slikui::Checkbox>("Flip zero-area triangles", st.p.flip_zero_area)
+    add_param_checkbox(sec_select, "Flip zero-area triangles", st.p.flip_zero_area)
         .on_change([&](bool v) { st.p.flip_zero_area = v; })
         .set_tooltip("Before features are selected, remove triangles with zero\n"
                      "area whose third corner lies inside an edge, by flipping\n"
                      "that edge against the triangle across it. The surface does\n"
                      "not change and creases along the edge are kept.");
-    auto& detect = sec_select.add<slikui::Checkbox>("Select features", st.p.detect_features);
+    auto& detect = add_param_checkbox(sec_select, "Select features", st.p.detect_features);
     detect.set_tooltip("Select creases from the angles between triangles, as set\n"
                        "below. Off: only boundary edges and edges you add are\n"
                        "features.");
@@ -1217,11 +1240,11 @@ int main(int argc, char** argv) {
         .set_log_scale(true);
     ui.size_abs = &sec_params.add<slikui::Label>("");
     ui.size_abs->set_color(ctx.theme().text_dim);
-    add_param_slider(sec_params, "Iterations", 1.f, 40.f, float(st.p.iterations), "%.0f", [&](float v) {
+    add_param_slider(sec_params, "Iterations", 1.f, 40.f, st.p.iterations, "%.0f", [&](float v) {
         st.p.iterations = int(v + 0.5f);
         mark_dirty(st, now);
     }).set_step(1.f);
-    auto& refine = sec_params.add<slikui::Checkbox>("Curvature refinement", st.p.curvature_refinement);
+    auto& refine = add_param_checkbox(sec_params, "Curvature refinement", st.p.curvature_refinement);
     refine.set_tooltip("Shorten edges where the surface curves, as set below.\n"
                        "Off: uniform edge length.");
     auto& curvature_slider = add_param_slider(sec_params, "Curvature angle", 0.f, 45.f, st.p.curvature_angle, "%.1f deg",
@@ -1249,7 +1272,7 @@ int main(int argc, char** argv) {
         for (slikui::Widget* w : sliders) w->enabled = v;
         mark_dirty(st, now);
     });
-    add_param_slider(sec_params, "Min vertices per feature loop", 0.f, 32.f, float(st.p.min_loop_vertices), "%.0f",
+    add_param_slider(sec_params, "Min vertices per feature loop", 0.f, 32.f, st.p.min_loop_vertices, "%.0f",
                      [&](float v) {
                          st.p.min_loop_vertices = int(v + 0.5f);
                          mark_dirty(st, now);
@@ -1257,22 +1280,22 @@ int main(int argc, char** argv) {
         .set_step(1.f)
         .set_tooltip("Closed feature or boundary lines, like the rim of a hole,\n"
                      "are never coarsened below this many vertices. 0: no limit.");
-    sec_params.add<slikui::Checkbox>("Split feature edges", st.p.refine_features).on_change([&](bool v) {
+    add_param_checkbox(sec_params, "Split feature edges", st.p.refine_features).on_change([&](bool v) {
         st.p.refine_features = v;
         mark_dirty(st, now);
     });
-    sec_params.add<slikui::Checkbox>("Collapse feature edges", st.p.coarsen_features).on_change([&](bool v) {
+    add_param_checkbox(sec_params, "Collapse feature edges", st.p.coarsen_features).on_change([&](bool v) {
         st.p.coarsen_features = v;
         mark_dirty(st, now);
     });
-    sec_params.add<slikui::Checkbox>("Remesh boundary edges", st.p.remesh_boundaries)
+    add_param_checkbox(sec_params, "Remesh boundary edges", st.p.remesh_boundaries)
         .on_change([&](bool v) {
             st.p.remesh_boundaries = v;
             mark_dirty(st, now);
         })
         .set_tooltip("Split and collapse boundary edges as feature edges\n"
                      "(following the two options above). Off: boundaries are kept as they are.");
-    sec_params.add<slikui::Checkbox>("Align diagonals with curvature", st.p.align_diagonals)
+    add_param_checkbox(sec_params, "Align diagonals with curvature", st.p.align_diagonals)
         .on_change([&](bool v) {
             st.p.align_diagonals = v;
             mark_dirty(st, now);
@@ -1291,7 +1314,7 @@ int main(int argc, char** argv) {
         .set_tooltip("Flips that align diagonals may not create a triangle\n"
                      "angle below this (unless one was already there).\n"
                      "Lower aligns more, with thinner triangles.");
-    sec_params.add<slikui::Checkbox>("Flip planar input edges", st.p.flip_planar_input)
+    add_param_checkbox(sec_params, "Flip planar input edges", st.p.flip_planar_input)
         .on_change([&](bool v) {
             st.p.flip_planar_input = v;
             mark_dirty(st, now);
@@ -1299,7 +1322,7 @@ int main(int argc, char** argv) {
         .set_tooltip("Before remeshing, flip edges between flat input triangles\n"
                      "where that raises the smallest angle. Feature edges are\n"
                      "never flipped.");
-    sec_params.add<slikui::Checkbox>("Remove input caps on features", st.p.remove_feature_caps)
+    add_param_checkbox(sec_params, "Remove input caps on features", st.p.remove_feature_caps)
         .on_change([&](bool v) {
             st.p.remove_feature_caps = v;
             mark_dirty(st, now);
@@ -1309,7 +1332,7 @@ int main(int argc, char** argv) {
                      "feature edge. Each apex is inserted into the opposite edge\n"
                      "and moved by at most 1% of the edge length; a feature on\n"
                      "that edge carries over to both halves.");
-    sec_params.add<slikui::Checkbox>("Split long input edges first", st.p.presplit)
+    add_param_checkbox(sec_params, "Split long input edges first", st.p.presplit)
         .on_change([&](bool v) {
             st.p.presplit = v;
             mark_dirty(st, now);
@@ -1317,7 +1340,7 @@ int main(int argc, char** argv) {
         .set_tooltip("Before the first iteration, split every edge longer than\n"
                      "4/3 of the edge length (with flips), so smoothing never\n"
                      "acts next to triangles much larger than the edge length.");
-    sec_params.add<slikui::Checkbox>("Flip edges for angles", st.p.flip_for_angles)
+    add_param_checkbox(sec_params, "Flip edges for angles", st.p.flip_for_angles)
         .on_change([&](bool v) {
             st.p.flip_for_angles = v;
             mark_dirty(st, now);
@@ -1325,7 +1348,7 @@ int main(int argc, char** argv) {
         .set_tooltip("After each iteration, flip non-feature edges where that\n"
                      "raises the smallest angle of the two triangles, unless\n"
                      "the flip would create a new feature edge.");
-    sec_params.add<slikui::Checkbox>("Merge valence-5 pairs", st.p.collapse_valence5_pairs)
+    add_param_checkbox(sec_params, "Merge valence-5 pairs", st.p.collapse_valence5_pairs)
         .on_change([&](bool v) {
             st.p.collapse_valence5_pairs = v;
             mark_dirty(st, now);
@@ -1333,7 +1356,7 @@ int main(int argc, char** argv) {
         .set_tooltip("Each iteration, collapse edges joining two valence-5\n"
                      "vertices into one valence-6 vertex, unless a triangle\n"
                      "would invert or get an angle under 10 degrees.");
-    sec_params.add<slikui::Checkbox>("Balance valence", st.p.balance_valence)
+    add_param_checkbox(sec_params, "Balance valence", st.p.balance_valence)
         .on_change([&](bool v) {
             st.p.balance_valence = v;
             mark_dirty(st, now);
@@ -1341,14 +1364,14 @@ int main(int argc, char** argv) {
         .set_tooltip("Each iteration, where a vertex with fewer than 6 edges\n"
                      "meets one with more, flip an edge to move one across,\n"
                      "keeping every angle at 10 degrees or more.");
-    sec_params.add<slikui::Checkbox>("Remove valence-3 vertices", st.p.remove_valence3)
+    add_param_checkbox(sec_params, "Remove valence-3 vertices", st.p.remove_valence3)
         .on_change([&](bool v) {
             st.p.remove_valence3 = v;
             mark_dirty(st, now);
         })
         .set_tooltip("Each iteration, remove every vertex with 3 edges that is\n"
                      "not on a feature, replacing its three triangles with one.");
-    sec_params.add<slikui::Checkbox>("Remove valence-4 vertices", st.p.remove_valence4)
+    add_param_checkbox(sec_params, "Remove valence-4 vertices", st.p.remove_valence4)
         .on_change([&](bool v) {
             st.p.remove_valence4 = v;
             mark_dirty(st, now);
@@ -1356,7 +1379,25 @@ int main(int argc, char** argv) {
         .set_tooltip("Each iteration, remove vertices with 4 edges that are\n"
                      "not on a feature, if the gap can be filled with two\n"
                      "triangles whose angles are all 10 degrees or more.");
-    sec_params.add<slikui::Checkbox>("Walk input surface", st.p.tracked_projection)
+    add_param_checkbox(sec_params, "Improve triangles at features", st.p.improve_feature_fans)
+        .on_change([&](bool v) {
+            st.p.improve_feature_fans = v;
+            mark_dirty(st, now);
+        })
+        .set_tooltip("Each iteration, where a vertex next to a feature line has\n"
+                     "a triangle on that edge with an angle under 20 degrees,\n"
+                     "keep whichever is best by smallest angle: its triangles\n"
+                     "as they are, collapsing it onto the feature vertex, or\n"
+                     "removing it and re-triangulating the hole.");
+    add_param_checkbox(sec_params, "Protect feature line ends", st.p.protect_feature_ends)
+        .on_change([&](bool v) {
+            st.p.protect_feature_ends = v;
+            mark_dirty(st, now);
+        })
+        .set_tooltip("Within one edge length of where a feature line ends,\n"
+                     "refuse splits that would fold the surface past the\n"
+                     "feature angle.");
+    add_param_checkbox(sec_params, "Walk input surface", st.p.tracked_projection)
         .on_change([&](bool v) {
             st.p.tracked_projection = v;
             mark_dirty(st, now);
@@ -1364,7 +1405,7 @@ int main(int argc, char** argv) {
         .set_tooltip("Project vertices by walking the input surface from the\n"
                      "triangle each one is on, instead of taking the nearest\n"
                      "point anywhere. Keeps vertices on their own side of thin walls.");
-    sec_params.add<slikui::Checkbox>("Multi-threading", st.p.multithreading)
+    add_param_checkbox(sec_params, "Multi-threading", st.p.multithreading)
         .on_change([&](bool v) {
             st.p.multithreading = v;
             mark_dirty(st, now);
@@ -1378,6 +1419,14 @@ int main(int argc, char** argv) {
         st.ui_dirty = true;
     });
     run_row.add<slikui::Spacer>();
+    run_row.add<slikui::Button>("Reset")
+        .on_click([&] {
+            st.p = params{};
+            for (auto& reset : widget_resets()) reset();
+            mark_dirty(st, now);
+        })
+        .set_tooltip("Set every feature selection and remeshing parameter back\n"
+                     "to its default. Your feature edits are kept.");
     ui.remesh = &run_row.add<slikui::Button>("Remesh");
     ui.remesh->set_variant(slikui::Button::Variant::Primary);
     ui.remesh->on_click([&] {

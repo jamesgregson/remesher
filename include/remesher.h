@@ -167,6 +167,22 @@ struct remesher_options {
     // valence 3, replacing its three triangles with one.
     bool remove_valence3 = true;
 
+    // Each iteration, for each ordinary vertex v joined to a feature (or
+    // boundary) vertex f by an edge with a triangle whose smallest angle
+    // is below 20 degrees, compare leaving v's triangles as they are,
+    // collapsing (f, v) into f, and removing v and filling its ring with
+    // the triangulation that has the largest smallest angle; keep
+    // whichever has the largest smallest angle.
+    bool improve_feature_fans = true;
+
+    // Within the local target edge length of a line end (a feature vertex
+    // with one feature edge, not on a boundary), splits may not fold the
+    // surface: no two triangles may come to meet at more than the feature
+    // angle across a non-feature edge, unless they already did and the
+    // split makes it no worse. (Smoothing moves are held to this
+    // everywhere.)
+    bool protect_feature_ends = true;
+
     // How points are projected back onto the input surface. Tracked: each
     // vertex remembers the input triangle it lies on, and projection walks
     // across neighbouring input triangles from there while that gets

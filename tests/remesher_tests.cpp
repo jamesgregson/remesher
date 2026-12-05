@@ -380,6 +380,54 @@ void test_balance_valence() {
     CHECK(is_closed_manifold(out));
 }
 
+// On gear2 (run_suite.py's case) the triangles left with an angle under
+// 20 degrees are next to feature lines; improve_feature_fans clears them by
+// collapsing or removing the ordinary vertex beside the feature.
+void test_improve_feature_fans() {
+    tri_mesh in;
+    load_obj(std::string(MESH_DIR) + "/gear2.obj", in.coords, in.tris);
+    double lo[3] = {in.coords[0], in.coords[1], in.coords[2]}, hi[3] = {lo[0], lo[1], lo[2]};
+    for (size_t i = 0; i < in.coords.size(); i += 3)
+        for (int k = 0; k < 3; k++) {
+            lo[k] = std::min(lo[k], in.coords[i + k]);
+            hi[k] = std::max(hi[k], in.coords[i + k]);
+        }
+    remesher_options opts;
+    opts.target_edge_length = 0.02 * std::max({hi[0] - lo[0], hi[1] - lo[1], hi[2] - lo[2]});
+    opts.feature_angle = 30.0;
+    const auto count_thin = [](const tri_mesh& m) {
+        int n = 0;
+        for (size_t t = 0; t + 2 < m.tris.size(); t += 3) {
+            double smallest = 180.0;
+            for (int k = 0; k < 3; k++) {
+                const double* a = &m.coords[3 * size_t(m.tris[t + k])];
+                const double* b = &m.coords[3 * size_t(m.tris[t + (k + 1) % 3])];
+                const double* c = &m.coords[3 * size_t(m.tris[t + (k + 2) % 3])];
+                double u[3], v[3];
+                for (int d = 0; d < 3; d++) {
+                    u[d] = b[d] - a[d];
+                    v[d] = c[d] - a[d];
+                }
+                const double dot = u[0] * v[0] + u[1] * v[1] + u[2] * v[2];
+                const double len = std::sqrt((u[0] * u[0] + u[1] * u[1] + u[2] * u[2]) *
+                                             (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]));
+                smallest = std::min(smallest, std::acos(std::clamp(dot / len, -1.0, 1.0)) * 180.0 / 3.141592653589793);
+            }
+            n += smallest < 20.0 ? 1 : 0;
+        }
+        return n;
+    };
+    opts.improve_feature_fans = false;
+    const int before = count_thin(run_remesh(in, opts));
+    opts.improve_feature_fans = true;
+    const tri_mesh out = run_remesh(in, opts);
+    const int after = count_thin(out);
+    std::cerr << "triangles under 20 degrees: " << before << " -> " << after << "\n";
+    CHECK(after < before);
+    CHECK(count_degenerate(out) == 0);
+    CHECK(is_closed_manifold(out));
+}
+
 // Valence flips clear most valence-4 vertices; on camelhead (smooth, with an
 // open boundary) a few survive them. Away from the boundary none is on a
 // feature, so each should go unless both fillings would make a bad triangle.
@@ -873,6 +921,7 @@ int main() {
         {"valence5_collapse", test_valence5_collapse},
         {"balance_valence", test_balance_valence},
         {"remove_valence4", test_remove_valence4},
+        {"improve_feature_fans", test_improve_feature_fans},
         {"remesh_boundaries", test_remesh_boundaries},
         {"feature_selection", test_feature_selection},
         {"multithreading", test_multithreading},

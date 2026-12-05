@@ -50,7 +50,7 @@ int main(int argc, const char** argv) {
     clopts.add_optional_parameter("-alignangle", ARGUMENT_DOUBLE, &opts.align_min_angle, 1, "flips that align diagonals with the curvature may not create angles below this (degrees)");
     bool no_merge = false;
     clopts.add_optional_parameter("-nomerge",    ARGUMENT_FLAG, &no_merge, 0, "don't merge input vertices with exactly the same coordinates before remeshing");
-    bool no_input_flip = false, no_angle_flip = false, no_valence_collapse = false, no_balance = false, no_valence4 = false, untracked = false, no_valence3 = false;
+    bool no_input_flip = false, no_angle_flip = false, no_valence_collapse = false, no_balance = false, no_valence4 = false, untracked = false, no_valence3 = false, no_feature_fans = false, no_end_protection = false;
     clopts.add_optional_parameter("-noflip",     ARGUMENT_FLAG, &no_input_flip, 0, "don't flip edges between coplanar input triangles before remeshing");
     bool multithreading = false;
     clopts.add_optional_parameter("-mt",         ARGUMENT_FLAG, &multithreading, 0, "run the parallel parts on 5 threads");
@@ -67,6 +67,8 @@ int main(int argc, const char** argv) {
     clopts.add_optional_parameter("-nobalance", ARGUMENT_FLAG, &no_balance, 0, "don't flip edges to move valence from vertices above 6 to vertices below 6");
     clopts.add_optional_parameter("-novalence4", ARGUMENT_FLAG, &no_valence4, 0, "don't remove valence-4 vertices");
     clopts.add_optional_parameter("-novalence3", ARGUMENT_FLAG, &no_valence3, 0, "don't remove valence-3 vertices");
+    clopts.add_optional_parameter("-noendprotect", ARGUMENT_FLAG, &no_end_protection, 0, "don't guard splits near the ends of feature lines against folding the surface");
+    clopts.add_optional_parameter("-nofeaturefans", ARGUMENT_FLAG, &no_feature_fans, 0, "don't collapse or remove vertices next to features to improve thin triangles there");
     clopts.add_optional_parameter("-untracked", ARGUMENT_FLAG, &untracked, 0, "project onto the nearest input point anywhere instead of walking the input surface from each vertex's own triangle");
     if (!clopts.parse(argc, argv))
         return 1;
@@ -83,6 +85,8 @@ int main(int argc, const char** argv) {
     opts.balance_valence = !no_balance;
     opts.remove_valence4 = !no_valence4;
     opts.remove_valence3 = !no_valence3;
+    opts.improve_feature_fans = !no_feature_fans;
+    opts.protect_feature_ends = !no_end_protection;
     opts.tracked_projection = !untracked;
 
     const std::string input_file = input_arg;

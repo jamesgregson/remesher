@@ -83,6 +83,8 @@ constexpr double kLowQualityAngle = 20.0 * pi / 180.0;
 
 // Edges whose two triangles meet at a dihedral angle below this (radians)
 // count as nearly coplanar: collapses never turn them into features.
+// smoothing moves may not make two triangles meet past this (cosine of 90 degrees)
+constexpr double kFoldCos = 0.0;
 constexpr double kCoplanarAngle = 10.0 * pi / 180.0;
 
 // The input's feature edges (sharp creases and boundaries) as line
@@ -841,6 +843,7 @@ public:
         for (int i = 0; i < m_opts.iterations; i++) {
             if (m_opts.progress)
                 m_opts.progress(i + 1, m_opts.iterations);
+            find_line_ends();
             update_edges();
             if (m_opts.collapse_valence5_pairs)
                 collapse_valence5_pairs();
@@ -858,6 +861,10 @@ public:
                 if (removed4 + removed3 == 0)
                     break;
             }
+            if (m_opts.improve_feature_fans)
+                for (int pass = 0; pass < 10; pass++)
+                    if (improve_feature_fans() == 0)
+                        break;
             if (m_opts.align_diagonals)
                 align_diagonals();
             // last, so every vertex the connectivity passes above added or
@@ -1867,6 +1874,122 @@ private:
         }
     }
 
+    // Line ends: feature vertices with exactly one feature edge, which is
+    // not a boundary edge. They never move (see slide_target), so their
+    // positions are collected once per iteration into cells of the target
+    // edge length for near_line_end().
+    void find_line_ends() {
+        m_end_cells.clear();
+        if (!m_opts.protect_feature_ends)
+            return;
+        m_end_cell = m_opts.target_edge_length;
+        for (auto& kv : m_mesh.vertices()) {
+            const vertex* v = kv.second;
+            if (!v->is_feature())
+                continue;
+            const std::vector<vertex*> n = feature_neighbours(v);
+            if (n.size() != 1 || !m_mesh.tri_for_edge(v, n[0]) || !m_mesh.tri_for_edge(n[0], v))
+                continue;
+            m_end_cells[end_cell_key(end_cell_of(v->pos()))].push_back(v->pos());
+        }
+    }
+
+    std::array<std::int64_t, 3> end_cell_of(const vec3d& p) const {
+        return {std::int64_t(std::floor(p[0] / m_end_cell)), std::int64_t(std::floor(p[1] / m_end_cell)),
+                std::int64_t(std::floor(p[2] / m_end_cell))};
+    }
+    static std::int64_t end_cell_key(const std::array<std::int64_t, 3>& c) {
+        return (c[0] & 0x1fffff) | ((c[1] & 0x1fffff) << 21) | ((c[2] & 0x1fffff) << 42);
+    }
+
+    // Whether p is within the local target edge length of a line end: the
+    // zone where splits must not fold the surface (see
+    // remesher_options::protect_feature_ends).
+    bool near_line_end(const vec3d& p) const {
+        if (m_end_cells.empty())
+            return false;
+        const double r = target_size(p);
+        const std::int64_t reach = std::int64_t(std::ceil(r / m_end_cell));
+        const std::array<std::int64_t, 3> c = end_cell_of(p);
+        for (std::int64_t x = -reach; x <= reach; x++)
+            for (std::int64_t y = -reach; y <= reach; y++)
+                for (std::int64_t z = -reach; z <= reach; z++) {
+                    auto it = m_end_cells.find(end_cell_key({c[0] + x, c[1] + y, c[2] + z}));
+                    if (it == m_end_cells.end())
+                        continue;
+                    for (const vec3d& e : it->second)
+                        if ((e - p).length_squared() < r * r)
+                            return true;
+                }
+        return false;
+    }
+
+    // The smallest cosine between the normals of the triangles tris (vertex
+    // triples) where two of them share an edge, and between each and the
+    // mesh triangle across its other edges (not feature edges; not one in
+    // replaced, the triangles tris stand in for). Vertex `moved` is taken
+    // to be at `at`; it may be nullptr for a vertex not in the mesh yet.
+    // 1 if there is no such pair.
+    double min_fold_cos(const std::vector<const vertex*>& tris, const std::vector<const triangle*>& replaced,
+                        const vertex* moved, const vec3d& at) const {
+        auto pos = [&](const vertex* x) { return x == moved ? at : x->pos(); };
+        const size_t n = tris.size() / 3;
+        std::vector<vec3d> normals(n);
+        for (size_t i = 0; i < n; i++) {
+            normals[i] = triangle_normal(pos(tris[3 * i]), pos(tris[3 * i + 1]), pos(tris[3 * i + 2]));
+            normals[i].normalize();
+        }
+        double worst = 1.0;
+        for (size_t i = 0; i < n; i++)
+            for (int e = 0; e < 3; e++) {
+                const vertex* x = tris[3 * i + e];
+                const vertex* y = tris[3 * i + (e + 1) % 3];
+                bool shared = false;
+                for (size_t j = 0; j < n && !shared; j++)
+                    for (int f = 0; f < 3; f++)
+                        if (j != i && tris[3 * j + f] == y && tris[3 * j + (f + 1) % 3] == x) {
+                            if (!x || !y || !m_mesh.edge_is_feature(x, y))
+                                worst = std::min(worst, normals[i].dot(normals[j]));
+                            shared = true;
+                            break;
+                        }
+                if (shared || !x || !y || m_mesh.edge_is_feature(x, y))
+                    continue;
+                const triangle* nb = m_mesh.tri_for_edge(y, x);
+                if (!nb || std::find(replaced.begin(), replaced.end(), nb) != replaced.end())
+                    continue;
+                vec3d nn = nb->normal();
+                if (nn.normalize() > 0.0)
+                    worst = std::min(worst, normals[i].dot(nn));
+            }
+        return worst;
+    }
+
+    // Whether a change (a smoothing move, or a split near a line end) that
+    // turns triangles with smallest fold cosine old_cos into ones with
+    // new_cos is allowed: it may not
+    // fold the surface past the feature angle unless it was already folded
+    // that much, and then not further.
+    bool keeps_unfolded(double old_cos, double new_cos, double limit) const {
+        return new_cos >= std::min(old_cos, limit);
+    }
+    bool keeps_unfolded(double old_cos, double new_cos) const {
+        return keeps_unfolded(old_cos, new_cos, m_feature_threshold);
+    }
+
+    // Whether splitting interior edge (a,b) of triangles t0 = (a,b,c) and
+    // t1 = (b,a,d) at p keeps the surface unfolded (see keeps_unfolded).
+    bool end_split_ok(const vertex* a, const vertex* b, const triangle* t0, const triangle* t1,
+                      const vec3d& p) const {
+        const vertex* c = t0->other(a, b);
+        const vertex* d = t1->other(a, b);
+        const std::vector<const triangle*> replaced = {t0, t1};
+        const double old_cos = min_fold_cos({a, b, c, b, a, d}, replaced, nullptr, p);
+        const double new_cos =
+            min_fold_cos({a, nullptr, c, a, d, nullptr, b, nullptr, d, b, c, nullptr}, replaced, nullptr, p);
+        return keeps_unfolded(old_cos, new_cos);
+    }
+
     // Where tangential smoothing moves non-feature vertex v: towards the
     // weighted average (see smoothing_weight) of the centroids of its
     // triangles, within its tangent plane, projected back onto the input
@@ -1987,10 +2110,14 @@ private:
     }
 
     // True if v can move to p without landing on another vertex, flipping
-    // one of its triangles, or making its neighbourhood degenerate (worst
-    // angle under 1 degree, and worse than before). A projected point can
-    // land exactly on an input corner a neighbour already holds, or on a
-    // crease next to vertices already on it.
+    // one of its triangles, folding the surface (see keeps_unfolded: two of
+    // its triangles, or one and the triangle across its far edge, meeting
+    // at more than the feature angle across a non-feature edge), or making
+    // its neighbourhood degenerate (worst angle under 1 degree, and worse
+    // than before). A projected point can land exactly on an input corner
+    // a neighbour already holds, or on a crease next to vertices already
+    // on it. Turning each triangle by less than 90 degrees is not enough:
+    // two neighbours turning opposite ways fold onto each other.
     bool move_is_safe(const vertex* v, const vec3d& p) const {
         if (near_existing_vertex(p, v, v, 1e-3 * m_opts.target_edge_length, v))
             return false;
@@ -2014,7 +2141,16 @@ private:
             old_min = std::min(old_min, min_triangle_angle(v->pos(), b->pos(), c->pos()));
             new_min = std::min(new_min, min_triangle_angle(p, b->pos(), c->pos()));
         }
-        return !(new_min < kMinCollapseAngle && new_min < old_min);
+        if (new_min < kMinCollapseAngle && new_min < old_min)
+            return false;
+        std::vector<const vertex*> star;
+        std::vector<const triangle*> tris;
+        for (const triangle* t : v->triangles()) {
+            tris.push_back(t);
+            const vertex* b = t->next(v);
+            star.insert(star.end(), {v, b, t->next(b)});
+        }
+        return keeps_unfolded(min_fold_cos(star, tris, v, v->pos()), min_fold_cos(star, tris, v, p), kFoldCos);
     }
 
     // Visits every edge once, flipping, splitting or collapsing it as
@@ -2340,6 +2476,13 @@ private:
                 return plan;
             pos = mid;
         }
+        // Near a line end the split may not fold the surface; try the plain
+        // midpoint, and don't split if that folds it too.
+        if (!is_feature_edge && near_line_end(mid) && !end_split_ok(a, b, t0, t1, pos)) {
+            if ((pos - mid).length_squared() == 0.0 || !end_split_ok(a, b, t0, t1, mid))
+                return plan;
+            pos = mid;
+        }
         plan.ok = true;
         plan.pos = pos;
         plan.projected = projected;
@@ -2658,6 +2801,229 @@ private:
         }
         return std::min(min_triangle_angle(a->pos(), b->pos(), c->pos()),
                         min_triangle_angle(a->pos(), c->pos(), d->pos()));
+    }
+
+    // The neighbours of v in the winding order of its triangles, which are
+    // fan[i] = (v, ring[i], ring[i+1]); false if the fan is not closed or a
+    // neighbour appears twice.
+    bool vertex_ring(vertex* v, std::vector<vertex*>& ring, std::vector<triangle*>& fan) const {
+        ring.clear();
+        fan.clear();
+        const size_t n = v->triangles().size();
+        if (n < 3)
+            return false;
+        vertex* first = (*v->triangles().begin())->next(v);
+        vertex* cur = first;
+        for (size_t i = 0; i < n; i++) {
+            triangle* t = m_mesh.tri_for_edge(v, cur);
+            if (!t)
+                return false;
+            ring.push_back(cur);
+            fan.push_back(t);
+            cur = t->next(cur);
+            if (cur == first)
+                break;
+        }
+        if (cur != first || ring.size() != n)
+            return false;
+        std::vector<vertex*> sorted = ring;
+        std::sort(sorted.begin(), sorted.end());
+        return std::adjacent_find(sorted.begin(), sorted.end()) == sorted.end();
+    }
+
+    // For the triangle (ring[i], ring[j], ring[m]) filling part of the ring
+    // of a removed vertex whose fan had summed normal old_n (avg: the same,
+    // normalized): its smallest angle, or -1 if it fails the checks of
+    // valence4_fill_quality(): it faces against old_n, tilts past the
+    // feature angle from avg or from the triangle across a ring edge that
+    // is not a feature, or has an edge across the ring that the mesh
+    // already has.
+    double ring_triangle_quality(const std::vector<vertex*>& ring, size_t i, size_t j, size_t m,
+                                 const vec3d& old_n, const vec3d& avg) const {
+        const size_t k = ring.size();
+        const vertex *a = ring[i], *b = ring[j], *c = ring[m];
+        vec3d n = triangle_normal(a->pos(), b->pos(), c->pos());
+        if (n.dot(old_n) <= 0.0 || n.normalize() <= 0.0 || n.dot(avg) < m_feature_threshold)
+            return -1.0;
+        const size_t idx[3] = {i, j, m};
+        for (int e = 0; e < 3; e++) {
+            const size_t p = idx[e], q = idx[(e + 1) % 3];
+            const vertex *x = ring[p], *y = ring[q];
+            if (q == (p + 1) % k) {  // a ring edge: against the triangle outside
+                if (m_mesh.edge_is_feature(x, y))
+                    continue;
+                const triangle* nb = m_mesh.tri_for_edge(y, x);
+                if (!nb)
+                    continue;
+                vec3d nn = nb->normal();
+                if (nn.normalize() > 0.0 && n.dot(nn) < m_feature_threshold)
+                    return -1.0;
+            } else if (m_mesh.tri_for_edge(x, y) || m_mesh.tri_for_edge(y, x)) {
+                return -1.0;
+            }
+        }
+        return min_triangle_angle(a->pos(), b->pos(), c->pos());
+    }
+
+    // The smallest angle of the triangles tris (ring index triples) filling
+    // the ring, or -1 if one fails ring_triangle_quality(), two of them
+    // meet at more than the feature angle, or a ring vertex would be left
+    // in fewer than three triangles (and fewer than it had).
+    double ring_fill_quality(const std::vector<vertex*>& ring, const std::vector<size_t>& tris,
+                             const vec3d& old_n, const vec3d& avg) const {
+        const size_t k = ring.size();
+        double q = pi;
+        std::vector<vec3d> normals;
+        std::vector<int> count(k, 0);
+        for (size_t t = 0; t + 2 < tris.size(); t += 3) {
+            const double a = ring_triangle_quality(ring, tris[t], tris[t + 1], tris[t + 2], old_n, avg);
+            if (a < 0.0)
+                return -1.0;
+            q = std::min(q, a);
+            vec3d n = triangle_normal(ring[tris[t]]->pos(), ring[tris[t + 1]]->pos(), ring[tris[t + 2]]->pos());
+            n.normalize();
+            normals.push_back(n);
+            for (int e = 0; e < 3; e++)
+                count[tris[t + e]]++;
+        }
+        // triangles sharing an edge across the ring
+        for (size_t s = 0; s < normals.size(); s++)
+            for (size_t t = s + 1; t < normals.size(); t++) {
+                int shared = 0;
+                for (int e = 0; e < 3; e++)
+                    for (int f = 0; f < 3; f++)
+                        shared += tris[3 * s + e] == tris[3 * t + f] ? 1 : 0;
+                if (shared == 2 && normals[s].dot(normals[t]) < m_feature_threshold)
+                    return -1.0;
+            }
+        // each ring vertex loses the two triangles of the fan it was in
+        for (size_t i = 0; i < k; i++) {
+            const int before = int(ring[i]->triangles().size());
+            const int after = before - 2 + count[i];
+            if (after < 3 && after < before)
+                return -1.0;
+        }
+        return q;
+    }
+
+    // The triangulation of the ring (as ring index triples) with the
+    // largest smallest angle among those whose triangles each pass
+    // ring_triangle_quality(); empty if there is none.
+    std::vector<size_t> best_ring_fill(const std::vector<vertex*>& ring, const vec3d& old_n,
+                                       const vec3d& avg) const {
+        const size_t k = ring.size();
+        // best[i][j]: the best smallest angle filling ring[i..j] (j > i)
+        // below the chord (i, j); split[i][j] the apex chosen
+        std::vector<std::vector<double>> best(k, std::vector<double>(k, -1.0));
+        std::vector<std::vector<size_t>> split(k, std::vector<size_t>(k, 0));
+        for (size_t i = 0; i + 1 < k; i++)
+            best[i][i + 1] = pi;
+        for (size_t len = 2; len < k; len++)
+            for (size_t i = 0; i + len < k; i++) {
+                const size_t j = i + len;
+                for (size_t m = i + 1; m < j; m++) {
+                    const double sub = std::min(best[i][m], best[m][j]);
+                    if (sub <= best[i][j])
+                        continue;
+                    const double q = std::min(sub, ring_triangle_quality(ring, i, m, j, old_n, avg));
+                    if (q > best[i][j]) {
+                        best[i][j] = q;
+                        split[i][j] = m;
+                    }
+                }
+            }
+        std::vector<size_t> tris;
+        if (best[0][k - 1] < 0.0)
+            return tris;
+        std::vector<std::pair<size_t, size_t>> todo = {{0, k - 1}};
+        while (!todo.empty()) {
+            const auto [i, j] = todo.back();
+            todo.pop_back();
+            if (j - i < 2)
+                continue;
+            const size_t m = split[i][j];
+            tris.insert(tris.end(), {i, m, j});
+            todo.push_back({i, m});
+            todo.push_back({m, j});
+        }
+        return tris;
+    }
+
+    // See remesher_options::improve_feature_fans. For each ordinary vertex
+    // v with a feature (or boundary) neighbour f whose edge (f, v) has a
+    // triangle with smallest angle below kLowQualityAngle, three outcomes
+    // are compared by the smallest angle over v's triangles or those that
+    // replace them: leaving them, collapsing (f, v) into f (the fan of
+    // v's ring from f; each such f is tried), and removing v and filling
+    // its ring with the triangulation that has the largest smallest angle.
+    // Fillings must pass ring_fill_quality(). Ties keep the mesh as it is.
+    // Returns the number of vertices removed.
+    int improve_feature_fans() {
+        std::vector<int> ids;
+        for (auto& kv : m_mesh.vertices())
+            if (!kv.second->is_feature())
+                ids.push_back(kv.first);
+        int removed = 0;
+        std::vector<vertex*> ring;
+        std::vector<triangle*> fan;
+        for (int id : ids) {
+            vertex* v = m_mesh.find_vertex(id);
+            if (!v || v->is_feature() || !vertex_ring(v, ring, fan))
+                continue;
+            const size_t k = ring.size();
+            std::vector<size_t> sources;  // the f to collapse towards
+            for (size_t i = 0; i < k; i++) {
+                if (!ring[i]->is_feature())
+                    continue;
+                // the two triangles on (v, ring[i])
+                const triangle* after = fan[i];
+                const triangle* before = fan[(i + k - 1) % k];
+                if (min_component(after->angles()) < kLowQualityAngle ||
+                    min_component(before->angles()) < kLowQualityAngle)
+                    sources.push_back(i);
+            }
+            if (sources.empty())
+                continue;
+
+            vec3d old_n(0.0, 0.0, 0.0);
+            double best = pi;
+            for (const triangle* t : fan) {
+                old_n += t->normal();
+                best = std::min(best, min_component(t->angles()));
+            }
+            vec3d avg = old_n;
+            if (avg.normalize() <= 0.0)
+                continue;
+            std::vector<size_t> chosen;
+            for (size_t s : sources) {
+                std::vector<size_t> tris;
+                for (size_t t = 1; t + 1 < k; t++)
+                    tris.insert(tris.end(), {s, (s + t) % k, (s + t + 1) % k});
+                const double q = ring_fill_quality(ring, tris, old_n, avg);
+                if (q > best) {
+                    best = q;
+                    chosen = tris;
+                }
+            }
+            const std::vector<size_t> fill = best_ring_fill(ring, old_n, avg);
+            if (!fill.empty()) {
+                const double q = ring_fill_quality(ring, fill, old_n, avg);
+                if (q > best) {
+                    best = q;
+                    chosen = fill;
+                }
+            }
+            if (chosen.empty())
+                continue;
+            std::vector<vertex*> add;
+            for (size_t i : chosen)
+                add.push_back(ring[i]);
+            if (!update_mesh_guarded(fan, add))
+                continue;
+            m_mesh.remove_vertex(v);
+            removed++;
+        }
+        return removed;
     }
 
     // For each edge joining an ordinary vertex u of valence below 6 to one,
@@ -3091,8 +3457,14 @@ private:
         for (const triangle* t : b->triangles())
             ring += t->normal();
         for (triangle* t : b->triangles()) {
-            // triangles using both a and b disappear in the collapse
+            // triangles using both a and b disappear in the collapse; a
+            // feature edge (b, x) of one carries over to (a, x), which the
+            // mesh already has (with an ear, two boundary edges (a, b) and
+            // (b, x), the interior edge (a, x) becomes a boundary)
             if (t->has_vertex(a)) {
+                vertex* x = t->other(a, b);
+                if (m_mesh.edge_is_feature(b, x))
+                    newfeatures.emplace_back(a, x);
                 rmtri.push_back(t);
                 continue;
             }
@@ -3168,9 +3540,12 @@ private:
                 m_loop_size[size_t(loop)]--;
             // b's feature edges carry over to a, except where the new edge
             // lies in a (nearly) flat region: when b was a bend of a
-            // feature line, the new edge can cut across a face instead
+            // feature line, the new edge can cut across a face instead. Not
+            // on a feature loop: its edges are features by selection, and
+            // flat triangles there bridge the hole it rims (a counterbore
+            // too shallow to resolve, say) rather than mark a lost crease.
             for (auto& f : newfeatures) {
-                if (!is_nearly_coplanar(f.first, f.second))
+                if (loop >= 0 || !is_nearly_coplanar(f.first, f.second))
                     m_mesh.mark_as_feature(f.first, f.second);
             }
         }
@@ -3194,6 +3569,8 @@ private:
     std::set<std::pair<int, int>> m_forced;
     std::unordered_set<int>                   m_feature_features;  // ids; see build_feature_lines()
     std::unordered_set<int>                   m_junctions;         // ids of input junctions
+    std::unordered_map<std::int64_t, std::vector<vec3d>> m_end_cells;  // line ends by cell (find_line_ends)
+    double                                    m_end_cell = 1.0;    // their cell size
     std::unordered_map<int, int>              m_loop_of;           // vertex id -> feature loop
     std::vector<int>                          m_loop_size;         // vertices on each feature loop
     mesh                                      m_mesh;
