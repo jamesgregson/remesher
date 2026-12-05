@@ -20,7 +20,8 @@ namespace trimesh {
 //
 // A removal is made only if the apex moves no more than tolerance (model
 // units) from any of those planes and from those creases, no triangle around
-// it turns over, no new cap is made, and the mesh stays manifold. Caps
+// it turns over, no new cap is made (unless the cap removed has no area:
+// any triangle with area is better), and the mesh stays manifold. Caps
 // with an edge listed in fixed_edges (pairs of vertex indices), or with an
 // edge that is non-manifold (more than two triangles, or a direction used
 // twice), are left alone. Vertices are not added or removed, so vertex indices stay valid.

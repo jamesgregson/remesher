@@ -200,6 +200,9 @@ private:
         const int k = int(std::max_element(ang.begin(), ang.end()) - ang.begin());
         const int p = vtx(t, k), a = vtx(t, k + 1), b = vtx(t, k + 2);  // t holds p->a->b
         if (fixed(p, a) || fixed(a, b) || fixed(b, p)) return false;
+        // a cap with no area: any triangle with area that replaces it is
+        // better, even a cap
+        const bool no_area = normal(t).length_squared() == 0.0;
         const int x_tri = tri(b, a);  // holds b->a->x
         const int x = x_tri >= 0 ? third(x_tri, a, b) : -1;
         if (x_tri >= 0) {
@@ -295,16 +298,16 @@ private:
         for (size_t i = 0; i < before.size() && ok; i++) {
             const int f = before[i].first;
             const vec3d n = normal(f);
-            if (n.length_squared() <= 0.0) ok = false;
+            if (n.length_squared() <= 0.0 && before[i].second.length_squared() > 0.0) ok = false;  // lost its area
             else if (!was_unreliable[i] && n.dot(before[i].second) <= 0.0) ok = false;
-            else if (!was_cap[i] && is_cap(f)) ok = false;
+            else if (!was_cap[i] && is_cap(f) && !no_area) ok = false;
         }
         if (ok && x_tri >= 0) {
             const vec3d px = pos(x);
             for (const auto& [u, w] : {std::pair<int, int>{b, p}, std::pair<int, int>{p, a}}) {
                 const vec3d n = (pos(w) - pos(u)).cross(px - pos(u));
                 if (n.length_squared() <= 0.0 || n.dot(x_normal) <= 0.0 ||
-                    cap_angles(angles(pos(u), pos(w), px)))
+                    (cap_angles(angles(pos(u), pos(w), px)) && !no_area))
                     ok = false;
             }
         }

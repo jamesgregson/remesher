@@ -105,6 +105,13 @@ struct remesher_options {
     // were exported separately so their seams are not treated as boundaries.
     bool merge_vertices = true;
 
+    // Input preparation, before features are selected (after merging):
+    // remove triangles with zero area whose third corner lies inside an
+    // edge by flipping that edge (see flip_zero_area_triangles()). The
+    // surface does not change, and the two edges that cover the flipped one
+    // remain, so creases along it are still found.
+    bool flip_zero_area = true;
+
     // Before remeshing, flip edges between coplanar input triangles where
     // that raises the smallest angle of the pair (see flip_planar_edges()).
     // This removes slivers on flat faces without changing the shape, so
@@ -207,6 +214,13 @@ struct feature_selection {
     std::vector<int> crease_edges;
     std::vector<double> crease_sides;
 };
+
+// The input's triangles as features are selected on them: after merging
+// (as indices of the first input vertex at each position) and the zero-area
+// flips, as the options say. Throws as remesh() does.
+void prepare_input(const remesher_options& options,
+                   const std::vector<double>& coords, const std::vector<int>& tris,
+                   std::vector<int>& out_tris);
 
 // Throws as remesh() does.
 void select_features(const remesher_options& options,

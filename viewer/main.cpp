@@ -129,6 +129,7 @@ struct params {
     bool remesh_boundaries = true;
     bool presplit = false;
     bool merge_vertices = true;
+    bool flip_zero_area = true;
     bool align_diagonals = true;
     float align_min_angle = 30.f;
     bool flip_planar_input = true;
@@ -154,7 +155,7 @@ struct view_overlays {
 // criteria, and the edge length scale its filters are measured in.
 struct selection_settings {
     float feature_angle = 0, strip_width = 0, min_feature_length = 0;
-    bool merge = false;
+    bool merge = false, flip_zero_area = false;  // input preparation
     float size = 0, curvature_angle = 0, max_refinement = 0;
     bool operator==(const selection_settings&) const = default;
 };
@@ -169,6 +170,10 @@ struct app_state {
     // input: the mesh as loaded, which the input view shows; features are
     // selected and edited on its edges
     std::string input_path;
+    std::shared_ptr<const mesh_data> source;  // as loaded
+    // as prepared (merged, zero-area triangles flipped away, as the
+    // settings say), in the loaded mesh's vertex indices: what the input
+    // view shows and features are selected and edited on
     std::shared_ptr<const mesh_data> input;
     std::shared_ptr<const selection_run> selected;
     // the features remeshing uses: those selected, with the hand edits made
@@ -284,6 +289,7 @@ trimesh::remesher_options make_options(const app_state& st) {
     o.remesh_boundaries = st.p.remesh_boundaries;
     o.presplit = st.p.presplit;
     o.merge_vertices = st.p.merge_vertices;
+    o.flip_zero_area = st.p.flip_zero_area;
     o.align_diagonals = st.p.align_diagonals;
     o.align_min_angle = st.p.align_min_angle;
     o.flip_planar_input = st.p.flip_planar_input;
@@ -303,6 +309,7 @@ selection_settings current_selection_settings(const app_state& st) {
     s.strip_width = st.p.feature_strip_width;
     s.min_feature_length = st.p.min_feature_length;
     s.merge = st.p.merge_vertices;
+    s.flip_zero_area = st.p.flip_zero_area;
     s.size = st.p.size;
     s.curvature_angle = st.p.curvature_angle;
     s.max_refinement = st.p.max_refinement;
@@ -310,6 +317,29 @@ selection_settings current_selection_settings(const app_state& st) {
 }
 
 int edit_count(const app_state& st) { return int(st.added_features.size() + st.removed_features.size()); }
+
+// Prepares the loaded mesh as the settings say (merging, zero-area flips)
+// for the input view. Returns an error message, if any.
+std::string prepare_now(app_state& st) {
+    if (!st.source) return {};
+    auto m = std::make_shared<mesh_data>();
+    m->coords = st.source->coords;
+    try {
+        trimesh::prepare_input(make_options(st), st.source->coords, st.source->tris, m->tris);
+    } catch (const std::exception& e) {
+        return std::string("Preparing the input failed: ") + e.what();
+    }
+    st.input = std::move(m);
+    st.input_quality = compute_quality(*st.input);
+    st.input_gpu.set_surface(*st.input, st.box.center);
+    st.input_gpu.set_highlight(*st.input, {}, st.box.center);
+    st.highlighted.clear();
+    st.degeneracies_dirty = true;
+    st.focus_index = -1;
+    st.features_dirty = true;
+    st.ui_dirty = true;
+    return {};
+}
 
 // Selects the features on the loaded mesh with the current settings, with
 // the hand edits applied. Returns an error message, if any.
@@ -321,7 +351,7 @@ std::string select_now(app_state& st) {
         o.removed_features.insert(o.removed_features.end(), {e.first, e.second});
     auto sel = std::make_shared<trimesh::feature_selection>();
     try {
-        trimesh::select_features(o, st.input->coords, st.input->tris, *sel);
+        trimesh::select_features(o, st.source->coords, st.source->tris, *sel);
     } catch (const std::exception& e) {
         return std::string("Selecting features failed: ") + e.what();
     }
@@ -351,7 +381,7 @@ void start_remesh(app_state& st) {
     for (const edge_key& e : st.features) sel->features.insert(sel->features.end(), {e.first, e.second});
     sel->added.clear();
     for (const edge_key& e : st.added_features) sel->added.insert(sel->added.end(), {e.first, e.second});
-    st.job = std::make_unique<remesh_job>(st.input, std::move(sel), make_options(st));
+    st.job = std::make_unique<remesh_job>(st.source, std::move(sel), make_options(st));
     st.dirty = false;
     st.ui_dirty = true;
 }
@@ -459,14 +489,9 @@ std::string load_mesh(app_state& st, const std::string& path) {
     }
     cancel_remesh(st);
     st.input_path = path;
-    st.input = m;
+    st.source = m;
     st.box = compute_bounds(*m);
-    st.input_quality = compute_quality(*m);
-    st.input_gpu.set_surface(*m, st.box.center);
-    st.input_gpu.set_highlight(*m, {}, st.box.center);
-    st.highlighted.clear();
-    st.degeneracies_dirty = true;
-    st.focus_index = -1;
+    if (const std::string err = prepare_now(st); !err.empty()) return err;
     st.output = mesh_data{};
     st.output_gpu.release();
     st.cam.frame(float(st.box.radius));
@@ -1136,6 +1161,12 @@ int main(int argc, char** argv) {
     ui.merge->set_tooltip("Merge input vertices at exactly the same position,\n"
                           "joining patches exported separately so their seams\n"
                           "are not treated as boundaries.");
+    sec_select.add<slikui::Checkbox>("Flip zero-area triangles", st.p.flip_zero_area)
+        .on_change([&](bool v) { st.p.flip_zero_area = v; })
+        .set_tooltip("Before features are selected, remove triangles with zero\n"
+                     "area whose third corner lies inside an edge, by flipping\n"
+                     "that edge against the triangle across it. The surface does\n"
+                     "not change and creases along the edge are kept.");
     ui.feature_angle = &add_param_slider(sec_select, "Feature angle", 0.f, 180.f, st.p.feature_angle, "%.0f deg",
                                          [&](float v) { st.p.feature_angle = v; });
     ui.feature_angle->set_step(1.f);
@@ -1496,6 +1527,9 @@ int main(int argc, char** argv) {
         // once no slider is being dragged. The hand edits are applied again.
         const bool mouse_down = glfwGetMouseButton(win.handle(), GLFW_MOUSE_BUTTON_LEFT) == GLFW_PRESS;
         if (st.selected && !mouse_down && !(current_selection_settings(st) == st.selected->with)) {
+            const selection_settings& was = st.selected->with;
+            if (was.merge != st.p.merge_vertices || was.flip_zero_area != st.p.flip_zero_area)
+                if (const std::string perr = prepare_now(st); !perr.empty()) toast(perr);
             const std::string serr = select_now(st);
             if (!serr.empty()) toast(serr);
         }

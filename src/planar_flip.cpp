@@ -71,6 +71,17 @@ public:
 
     // never flip edge (a, b)
     void fix(int a, int b) { m_fixed.insert(key(std::min(a, b), std::max(a, b))); }
+    // flip only to remove a triangle with zero area lying along the edge
+    bool zero_area_only = false;
+    // flip feature edge (a, b) only to remove a triangle with zero area on it
+    void feature(int a, int b) { m_features.insert(key(std::min(a, b), std::max(a, b))); }
+    // the features after the flips, as pairs
+    std::vector<int> features() const {
+        std::vector<int> out;
+        for (std::uint64_t k : m_features) out.insert(out.end(), {int(k >> 32), int(k & 0xffffffffu)});
+        return out;
+    }
+    std::vector<int> splits;  // (a, b, c) for each feature edge flipped away
 
     int run() {
         std::deque<std::pair<int, int>> queue;
@@ -164,10 +175,37 @@ private:
         if ((pa - pc).cross(pd - pc).dot(n) <= tiny || (pb - pd).cross(pc - pd).dot(n) <= tiny)
             return false;
 
+        if (zero_area_only) {
+            // one triangle with zero area, its third corner inside (a,b);
+            // the other with area (then the flip keeps its plane)
+            const bool z0 = n0.length() <= zero, z1 = n1.length() <= zero;
+            if (z0 == z1)
+                return false;
+            const vec3d ab = pb - pa;
+            const double s = ((z0 ? pc : pd) - pa).dot(ab) / ab.length_squared();
+            if (!(s > 0.0 && s < 1.0))
+                return false;
+        }
+
         const double before = std::min(min_angle(pa, pb, pc), min_angle(pb, pa, pd));
         const double after = std::min(min_angle(pc, pa, pd), min_angle(pd, pb, pc));
         if (!(after > before + kMinGain))
             return false;
+
+        // a feature edge goes only if one of its triangles has zero area
+        // with its third corner on the edge, which keeps the line covered
+        int middle = -1;
+        const bool is_feature = m_features.count(key(std::min(a, b), std::max(a, b))) != 0;
+        if (is_feature) {
+            const vec3d ab = pb - pa;
+            for (const auto& [m, nm] : {std::pair<int, const vec3d*>{c, &n0}, {d, &n1}}) {
+                if (nm->length() > zero) continue;
+                const double s = (m_pos[m] - pa).dot(ab) / ab.length_squared();
+                if (s > 0.0 && s < 1.0) middle = m;
+            }
+            if (middle < 0)
+                return false;
+        }
 
         // t0 becomes (c,a,d) and t1 becomes (d,b,c), keeping orientation
         m_half.erase(key(a, b));
@@ -176,6 +214,12 @@ private:
         set_tri(t1, d, b, c);
         m_last_c = c;
         m_last_d = d;
+        if (is_feature) {
+            m_features.erase(key(std::min(a, b), std::max(a, b)));
+            m_features.insert(key(std::min(a, middle), std::max(a, middle)));
+            m_features.insert(key(std::min(middle, b), std::max(middle, b)));
+            splits.insert(splits.end(), {a, b, middle});
+        }
         return true;
     }
 
@@ -192,19 +236,37 @@ private:
     std::vector<vec3d> m_pos;
     std::unordered_map<std::uint64_t, int> m_half;  // directed edge -> triangle
     std::unordered_set<std::uint64_t> m_fixed;      // undirected edges never flipped
+    std::unordered_set<std::uint64_t> m_features;   // undirected; see feature()
     int m_last_c = -1, m_last_d = -1;
 };
 
 }  // namespace
 
-int flip_planar_edges(const std::vector<double>& coords, std::vector<int>& tris, const std::vector<int>* fixed_edges) {
+int flip_zero_area_triangles(const std::vector<double>& coords, std::vector<int>& tris) {
+    if (tris.size() % 3 != 0)
+        throw std::invalid_argument("flip_zero_area_triangles: tris must have a multiple of 3 entries");
+    flipper f(coords, tris);
+    f.zero_area_only = true;
+    return f.run();
+}
+
+int flip_planar_edges(const std::vector<double>& coords, std::vector<int>& tris, const std::vector<int>* fixed_edges,
+                      std::vector<int>* features, std::vector<int>* splits) {
     if (tris.size() % 3 != 0)
         throw std::invalid_argument("flip_planar_edges: tris must have a multiple of 3 entries");
     flipper f(coords, tris);
     if (fixed_edges)
         for (size_t i = 0; i + 1 < fixed_edges->size(); i += 2)
             f.fix((*fixed_edges)[i], (*fixed_edges)[i + 1]);
-    return f.run();
+    if (features)
+        for (size_t i = 0; i + 1 < features->size(); i += 2)
+            f.feature((*features)[i], (*features)[i + 1]);
+    const int flips = f.run();
+    if (features)
+        *features = f.features();
+    if (splits)
+        *splits = f.splits;
+    return flips;
 }
 
 }  // namespace trimesh

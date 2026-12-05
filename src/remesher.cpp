@@ -895,7 +895,11 @@ private:
                     continue;  // each interior edge once
                 if (removed.count(key_of(a->id(), b->id())) || forced.count(key_of(a->id(), b->id())))
                     continue;  // decided by the user
-                const double c = unit_normal(t).dot(unit_normal(n));
+                // past triangles with no area, which have no normal
+                const vec3d nt = normal_past(t, a, b), nn = normal_past(n, a, b);
+                if (nt.length_squared() == 0.0 || nn.length_squared() == 0.0)
+                    continue;
+                const double c = nt.dot(nn);
                 if (c < m_feature_threshold)
                     creases.push_back({a, b, t, n, c});
             }
@@ -1078,6 +1082,28 @@ private:
         vec3d n = t->normal();
         n.normalize();
         return n;
+    }
+
+    // The unit normal of t; if t has no area, that of the first triangle
+    // with area reached by crossing such triangles as walk_across() does,
+    // entering t by edge (x, y) and leaving through the longer of its other
+    // two edges. Zero if there is none (a boundary, or only triangles with
+    // no area).
+    vec3d normal_past(const triangle* t, const vertex* x, const vertex* y) const {
+        constexpr int kMaxSteps = 64;
+        for (int step = 0; step < kMaxSteps && t; step++) {
+            vec3d n = t->normal();
+            if (n.normalize() > 0.0)
+                return n;
+            const vertex* z = t->other(x, y);
+            const bool xz = (z->pos() - x->pos()).length_squared() >= (z->pos() - y->pos()).length_squared();
+            const vertex* u = xz ? x : z;
+            const vertex* v = xz ? z : y;
+            t = across(t, u, v);
+            x = u;
+            y = v;
+        }
+        return vec3d(0.0, 0.0, 0.0);
     }
 
     // the triangle across edge (x, y) of t, or nullptr on a boundary
@@ -2703,7 +2729,8 @@ void check_options(const remesher_options& options) {
         throw std::invalid_argument("remesh: min_loop_vertices must be non-negative");
 }
 
-// The input with its vertices merged if the options say so; old_to_new
+// The input with its vertices merged and its zero-area triangles flipped
+// away, if the options say so; old_to_new
 // receives each input vertex's index in it (-1 if dropped).
 void merge_stage(const remesher_options& options, const std::vector<double>& coords, const std::vector<int>& tris,
                  std::vector<double>& out_coords, std::vector<int>& out_tris, std::vector<int>& old_to_new) {
@@ -2719,6 +2746,8 @@ void merge_stage(const remesher_options& options, const std::vector<double>& coo
         for (int v = 0; v < nverts; v++)
             old_to_new[size_t(v)] = v;
     }
+    if (options.flip_zero_area)
+        flip_zero_area_triangles(out_coords, out_tris);
 }
 
 // Pairs of input vertex indices carried to the merged numbering; pairs that
@@ -2740,6 +2769,20 @@ std::vector<int> carry_pairs(const std::vector<int>& pairs, const std::vector<in
 }
 
 }  // namespace
+
+void prepare_input(const remesher_options& options,
+                   const std::vector<double>& coords, const std::vector<int>& tris,
+                   std::vector<int>& out_tris) {
+    std::vector<double> in_coords;
+    std::vector<int> old_to_new;
+    merge_stage(options, coords, tris, in_coords, out_tris, old_to_new);
+    std::vector<int> new_to_old(in_coords.size() / 3, -1);
+    for (size_t v = old_to_new.size(); v-- > 0;)
+        if (old_to_new[v] >= 0)
+            new_to_old[size_t(old_to_new[v])] = int(v);
+    for (int& id : out_tris)
+        id = new_to_old[size_t(id)];
+}
 
 void select_features(const remesher_options& options,
                      const std::vector<double>& coords, const std::vector<int>& tris,
@@ -2785,14 +2828,8 @@ void remesh(const remesher_options& options,
         std::copy_n(selection.crease_sides.begin() + long(3 * i), 6, v.begin());
         sides[{e[0], e[1]}] = v;
     }
-    // the features stay as they are: planar flips leave them alone, and cap
-    // removal carries a feature it splits to both halves
-    if (options.flip_planar_input)
-        flip_planar_edges(in.coords, in.tris, &in.features);
-    if (options.remove_feature_caps) {
-        std::vector<int> splits;
-        remove_feature_caps(in.coords, in.tris, options.feature_angle, kCapTolerance * options.target_edge_length,
-                            &in.added, &in.features, &splits);
+    // a feature edge (a,b) replaced by (a,p) and (p,b): its sides carry over
+    auto carry_sides = [&sides](const std::vector<int>& splits) {
         for (size_t i = 0; i + 2 < splits.size(); i += 3) {
             const int a = splits[i], b = splits[i + 1], p = splits[i + 2];
             for (const auto& [x, y, flip] : {std::tuple<int, int, bool>{a, b, false}, {b, a, true}}) {
@@ -2807,6 +2844,21 @@ void remesh(const remesher_options& options,
                 sides[{p, b}] = v;
             }
         }
+    };
+    // the features stay where they are: planar flips flip a feature edge
+    // only to remove a triangle with zero area lying along it, and cap
+    // removal splits one only at a cap's apex; either way the feature
+    // carries over to both halves
+    if (options.flip_planar_input) {
+        std::vector<int> splits;
+        flip_planar_edges(in.coords, in.tris, nullptr, &in.features, &splits);
+        carry_sides(splits);
+    }
+    if (options.remove_feature_caps) {
+        std::vector<int> splits;
+        remove_feature_caps(in.coords, in.tris, options.feature_angle, kCapTolerance * options.target_edge_length,
+                            &in.added, &in.features, &splits);
+        carry_sides(splits);
     }
     for (const auto& [e, v] : sides) {
         in.crease_edges.insert(in.crease_edges.end(), {e.first, e.second});
