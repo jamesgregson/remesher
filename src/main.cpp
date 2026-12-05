@@ -52,6 +52,10 @@ int main(int argc, const char** argv) {
     clopts.add_optional_parameter("-nomerge",    ARGUMENT_FLAG, &no_merge, 0, "don't merge input vertices with exactly the same coordinates before remeshing");
     bool no_input_flip = false, no_angle_flip = false, no_valence_collapse = false, no_balance = false, no_valence4 = false, untracked = false, no_valence3 = false;
     clopts.add_optional_parameter("-noflip",     ARGUMENT_FLAG, &no_input_flip, 0, "don't flip edges between coplanar input triangles before remeshing");
+    bool multithreading = false;
+    clopts.add_optional_parameter("-mt",         ARGUMENT_FLAG, &multithreading, 0, "run the parallel parts on 5 threads");
+    bool no_features = false;
+    clopts.add_optional_parameter("-nofeatures", ARGUMENT_FLAG, &no_features, 0, "don't select creases from dihedral angles: only boundaries are features");
     bool no_caps = false;
     bool keep_boundaries = false;
     bool presplit = false;
@@ -70,6 +74,8 @@ int main(int argc, const char** argv) {
     opts.align_diagonals = !no_align;
     opts.flip_planar_input = !no_input_flip;
     opts.remove_feature_caps = !no_caps;
+    opts.detect_features = !no_features;
+    opts.multithreading = multithreading;
     opts.remesh_boundaries = !keep_boundaries;
     opts.presplit = presplit;
     opts.flip_for_angles = !no_angle_flip;

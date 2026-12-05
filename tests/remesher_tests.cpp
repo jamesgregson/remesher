@@ -450,6 +450,21 @@ void test_feature_selection() {
     CHECK(is_closed_manifold(smooth));
 }
 
+// Multithreading changes only the time, not the result: camelhead (large
+// enough for the parallel paths) comes out the same with it on and off.
+void test_multithreading() {
+    tri_mesh in;
+    load_obj(std::string(MESH_DIR) + "/camelhead.obj", in.coords, in.tris);
+    remesher_options opts;
+    opts.target_edge_length = 0.005;
+    opts.iterations = 3;
+    const tri_mesh one = run_remesh(in, opts);
+    opts.multithreading = true;
+    const tri_mesh many = run_remesh(in, opts);
+    CHECK(one.coords == many.coords);
+    CHECK(one.tris == many.tris);
+}
+
 // camelhead has one open boundary of 56 edges about 0.02 long. At a target
 // of 0.05 the boundary is kept as it is with remesh_boundaries off; on,
 // its edges are collapsed towards the target, and each boundary vertex
@@ -860,6 +875,7 @@ int main() {
         {"remove_valence4", test_remove_valence4},
         {"remesh_boundaries", test_remesh_boundaries},
         {"feature_selection", test_feature_selection},
+        {"multithreading", test_multithreading},
         {"min_loop_vertices", test_min_loop_vertices},
         {"merge_vertices", test_merge_vertices},
         {"align_diagonals", test_align_diagonals},

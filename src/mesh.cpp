@@ -1,6 +1,7 @@
 #include "mesh.h"
 
 #include <algorithm>
+#include <map>
 #include <cmath>
 #include <stdexcept>
 
@@ -34,14 +35,61 @@ vertex* triangle::other(const vertex* a, const vertex* b) const {
     return cnt == 2 ? oth : nullptr;
 }
 
+namespace {
+// the block of ids this thread takes new ids from, if any
+thread_local mesh::id_block* t_ids = nullptr;
+}  // namespace
+
+mesh::id_block mesh::take_ids(int vertices, int triangles) {
+    id_block b;
+    b.next_vertex = m_next_vertex_id;
+    b.end_vertex = m_next_vertex_id += vertices;
+    b.next_triangle = m_next_triangle_id;
+    b.end_triangle = m_next_triangle_id += triangles;
+    m_verts.reserve(size_t(m_next_vertex_id));
+    m_tris.reserve(size_t(m_next_triangle_id));
+    return b;
+}
+
+void mesh::use_ids(id_block* block) { t_ids = block; }
+
+void mesh::compact_ids(std::vector<int>& old_to_new) {
+    old_to_new.assign(size_t(m_next_vertex_id), -1);
+    std::vector<vertex*> verts;
+    std::vector<triangle*> tris;
+    for (auto& kv : m_verts) {
+        old_to_new[size_t(kv.first)] = int(verts.size());
+        verts.push_back(kv.second);
+    }
+    for (auto& kv : m_tris)
+        tris.push_back(kv.second);
+    m_verts.clear();
+    m_tris.clear();
+    for (size_t i = 0; i < verts.size(); i++) {
+        vertex* v = verts[i];
+        v->m_id = int(i);
+        m_verts.insert(v->m_id, v);
+        auto& nbrs = v->m_feature_nbrs;
+        for (int& id : nbrs)
+            id = size_t(id) < old_to_new.size() ? old_to_new[size_t(id)] : -1;
+        nbrs.erase(std::remove(nbrs.begin(), nbrs.end(), -1), nbrs.end());
+    }
+    for (size_t i = 0; i < tris.size(); i++) {
+        tris[i]->m_id = int(i);
+        m_tris.insert(int(i), tris[i]);
+    }
+    m_next_vertex_id = int(verts.size());
+    m_next_triangle_id = int(tris.size());
+}
+
 mesh::~mesh() {
     for (auto& kv : m_tris) delete kv.second;
     for (auto& kv : m_verts) delete kv.second;
 }
 
 vertex* mesh::add_vertex(const vec3d& pos) {
-    vertex* v = new vertex(m_next_vertex_id++, pos);
-    m_verts[v->id()] = v;
+    vertex* v = new vertex(t_ids ? t_ids->next_vertex++ : m_next_vertex_id++, pos);
+    m_verts.insert(v->id(), v);
     return v;
 }
 
@@ -53,8 +101,7 @@ void mesh::remove_vertex(vertex* v) {
 }
 
 vertex* mesh::find_vertex(int id) const {
-    auto it = m_verts.find(id);
-    return it != m_verts.end() ? it->second : nullptr;
+    return m_verts.find(id);
 }
 
 bool mesh::has_vertex(const vertex* v) const {
@@ -73,14 +120,11 @@ triangle* mesh::add_triangle(vertex* a, vertex* b, vertex* c) {
             throw std::logic_error("add_triangle: triangle would be duplicated");
     }
 
-    triangle* t = new triangle(m_next_triangle_id++, a, b, c);
-    m_tris[t->id()] = t;
+    triangle* t = new triangle(t_ids ? t_ids->next_triangle++ : m_next_triangle_id++, a, b, c);
+    m_tris.insert(t->id(), t);
     a->add_triangle(t);
     b->add_triangle(t);
     c->add_triangle(t);
-    m_tri_for_edge[halfedge_key(a, b)] = t;
-    m_tri_for_edge[halfedge_key(b, c)] = t;
-    m_tri_for_edge[halfedge_key(c, a)] = t;
     if (!check_mesh_pointers(t))
         throw std::logic_error("add_triangle: mesh pointers incorrect");
     return t;
@@ -95,31 +139,34 @@ void mesh::remove_triangle(triangle* t) {
     a->remove_triangle(t);
     b->remove_triangle(t);
     c->remove_triangle(t);
-    m_tri_for_edge.erase(halfedge_key(a, b));
-    m_tri_for_edge.erase(halfedge_key(b, c));
-    m_tri_for_edge.erase(halfedge_key(c, a));
     delete t;
 }
 
 bool mesh::has_triangle(const triangle* t) const {
     if (!t) return false;
-    auto it = m_tris.find(t->id());
-    return it != m_tris.end() && it->second == t;
+    return m_tris.find(t->id()) == t;
 }
 
+// found among a's triangles, so that only a's own data is read
 triangle* mesh::tri_for_edge(const vertex* a, const vertex* b) const {
-    auto it = m_tri_for_edge.find(halfedge_key(a, b));
-    return it != m_tri_for_edge.end() ? it->second : nullptr;
+    for (triangle* t : a->triangles())
+        if (t->next(a) == b)
+            return t;
+    return nullptr;
 }
 
 void mesh::mark_as_feature(vertex* a, vertex* b) {
     a->set_feature(true);
     b->set_feature(true);
-    m_features.insert(edge_key(a, b));
+    if (!edge_is_feature(a, b)) {
+        a->m_feature_nbrs.push_back(b->id());
+        b->m_feature_nbrs.push_back(a->id());
+    }
 }
 
 bool mesh::edge_is_feature(const vertex* a, const vertex* b) const {
-    return m_features.count(edge_key(a, b)) != 0;
+    const std::vector<int>& n = a->m_feature_nbrs;
+    return std::find(n.begin(), n.end(), b->id()) != n.end();
 }
 
 void mesh::get_mesh(std::vector<double>& coords, std::vector<int>& tris, std::vector<int>* features) const {
@@ -141,10 +188,19 @@ void mesh::get_mesh(std::vector<double>& coords, std::vector<int>& tris, std::ve
             tris.push_back(vid[t->vtx(i)]);
     }
     if (features) {
-        for (const halfedge& e : m_features) {
-            // the set keeps pairs whose edge has since been split or
-            // collapsed away; only edges still in the mesh count
-            if (!m_tri_for_edge.count(e) && !m_tri_for_edge.count(halfedge(e.second, e.first)))
+        // in id order, as the output always was
+        std::vector<std::pair<int, int>> sorted;
+        for (auto& kv : m_verts)
+            for (int u : kv.second->m_feature_nbrs)
+                if (kv.first < u)
+                    sorted.emplace_back(kv.first, u);
+        std::sort(sorted.begin(), sorted.end());
+        for (const auto& e : sorted) {
+            // edges since split or collapsed away stay listed; only edges
+            // still in the mesh count
+            const vertex* va = find_vertex(e.first);
+            const vertex* vb = find_vertex(e.second);
+            if (!vb || (!tri_for_edge(va, vb) && !tri_for_edge(vb, va)))
                 continue;
             auto a = index_of_id.find(e.first), b = index_of_id.find(e.second);
             if (a != index_of_id.end() && b != index_of_id.end()) {

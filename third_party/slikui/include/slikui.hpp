@@ -12873,16 +12873,19 @@ public:
         float label_h = shows_value() ? 15.f : 0.f;
         float cy = bounds.y + label_h + (bounds.h - label_h) * .5f;
         float x0 = bounds.x + 8, x1 = bounds.right() - 8;
-        env.list.line({x0, cy}, {x1, cy}, t.surface_alt, 4);
+        // disabled: track, knob and text faded
+        const float fade = enabled ? 1.f : .35f;
+        env.list.line({x0, cy}, {x1, cy}, t.surface_alt.faded(fade), 4);
         float fx = x0 + fraction_.value * (x1 - x0);
-        if (fx > x0) env.list.line({x0, cy}, {fx, cy}, t.accent, 4);
-        env.list.circle({fx, cy}, 7, Color::white());
-        env.list.circle({fx, cy}, 6, t.accent);
+        if (fx > x0) env.list.line({x0, cy}, {fx, cy}, t.accent.faded(fade), 4);
+        env.list.circle({fx, cy}, 7, Color::white().faded(fade));
+        env.list.circle({fx, cy}, 6, t.accent.faded(fade));
         if (shows_value()) {
             float ty = bounds.y + 1;
-            if (!label_.empty()) paint_text(env, label_lay_, {bounds.x, ty}, t.text_dim, inv);
+            const Color text = t.text_dim.faded(fade);
+            if (!label_.empty()) paint_text(env, label_lay_, {bounds.x, ty}, text, inv);
             float vw = value_lay_.size.w * inv;
-            paint_text(env, value_lay_, {bounds.right() - vw, ty}, t.text_dim, inv);
+            paint_text(env, value_lay_, {bounds.right() - vw, ty}, text, inv);
         }
     }
 
@@ -12910,7 +12913,7 @@ public:
             }
             return false;
         case Event::Type::KeyPress:
-            if (!focused) return false;
+            if (!focused || !enabled) return false;
             switch (e.key) {
             case Key::Left:
             case Key::Down: set_value(value_ - key_step(), true); return true;

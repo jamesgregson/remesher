@@ -12,6 +12,7 @@
 #include "slikui.hpp"  // also brings in system OpenGL and, with GLFW available, the window wrapper
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cmath>
@@ -119,8 +120,11 @@ struct params {
     float size = 0.02f;  // target edge length as a fraction of the bounding box
     float feature_angle = 45.f;
     int iterations = 10;
-    float curvature_angle = 0.f;  // degrees; 0: uniform edge length
-    float max_refinement = 10.f;  // target edge / shortest edge
+    bool detect_features = true;
+    bool curvature_refinement = false;
+    bool multithreading = false;
+    float curvature_angle = 22.5f;  // degrees, with curvature_refinement
+    float max_refinement = 5.f;  // target edge / shortest edge
     int min_loop_vertices = 8;
     float feature_strip_width = 0.3f;  // fraction of the target edge length
     float min_feature_length = 1.0f;   // fraction of the target edge length
@@ -156,6 +160,7 @@ struct view_overlays {
 struct selection_settings {
     float feature_angle = 0, strip_width = 0, min_feature_length = 0;
     bool merge = false, flip_zero_area = false;  // input preparation
+    bool detect_features = false;
     float size = 0, curvature_angle = 0, max_refinement = 0;
     bool operator==(const selection_settings&) const = default;
 };
@@ -279,7 +284,9 @@ trimesh::remesher_options make_options(const app_state& st) {
     o.target_edge_length = st.p.size * st.box.longest_side;
     o.feature_angle = st.p.feature_angle;
     o.iterations = st.p.iterations;
-    o.curvature_angle = st.p.curvature_angle;
+    o.curvature_angle = st.p.curvature_refinement ? st.p.curvature_angle : 0.f;
+    o.detect_features = st.p.detect_features;
+    o.multithreading = st.p.multithreading;
     o.max_refinement = st.p.max_refinement;
     o.min_loop_vertices = st.p.min_loop_vertices;
     o.feature_strip_width = st.p.feature_strip_width;
@@ -310,9 +317,11 @@ selection_settings current_selection_settings(const app_state& st) {
     s.min_feature_length = st.p.min_feature_length;
     s.merge = st.p.merge_vertices;
     s.flip_zero_area = st.p.flip_zero_area;
+    s.detect_features = st.p.detect_features;
     s.size = st.p.size;
-    s.curvature_angle = st.p.curvature_angle;
-    s.max_refinement = st.p.max_refinement;
+    // as remeshing uses them
+    s.curvature_angle = st.p.curvature_refinement ? st.p.curvature_angle : 0.f;
+    s.max_refinement = st.p.curvature_refinement ? st.p.max_refinement : 0.f;
     return s;
 }
 
@@ -1167,6 +1176,10 @@ int main(int argc, char** argv) {
                      "area whose third corner lies inside an edge, by flipping\n"
                      "that edge against the triangle across it. The surface does\n"
                      "not change and creases along the edge are kept.");
+    auto& detect = sec_select.add<slikui::Checkbox>("Select features", st.p.detect_features);
+    detect.set_tooltip("Select creases from the angles between triangles, as set\n"
+                       "below. Off: only boundary edges and edges you add are\n"
+                       "features.");
     ui.feature_angle = &add_param_slider(sec_select, "Feature angle", 0.f, 180.f, st.p.feature_angle, "%.0f deg",
                                          [&](float v) { st.p.feature_angle = v; });
     ui.feature_angle->set_step(1.f);
@@ -1182,6 +1195,16 @@ int main(int argc, char** argv) {
     ui.min_feature_length->set_tooltip("Dangling crease lines shorter than this many edge\n"
                                        "lengths are dropped. Loops and boundaries are never\n"
                                        "dropped (remove a loop by hand). 0: off.");
+    auto enable_selection = [&ui](bool on) {
+        for (slikui::Widget* w : {static_cast<slikui::Widget*>(ui.feature_angle), static_cast<slikui::Widget*>(ui.strip_width),
+                                  static_cast<slikui::Widget*>(ui.min_feature_length)})
+            w->enabled = on;
+    };
+    enable_selection(st.p.detect_features);
+    detect.on_change([&st, enable_selection](bool v) {
+        st.p.detect_features = v;
+        enable_selection(v);
+    });
 
     // Parameters
     auto& sec_params = acc.add_section("Remeshing", true);
@@ -1198,25 +1221,34 @@ int main(int argc, char** argv) {
         st.p.iterations = int(v + 0.5f);
         mark_dirty(st, now);
     }).set_step(1.f);
-    add_param_slider(sec_params, "Curvature angle", 0.f, 45.f, st.p.curvature_angle, "%.0f deg",
+    auto& refine = sec_params.add<slikui::Checkbox>("Curvature refinement", st.p.curvature_refinement);
+    refine.set_tooltip("Shorten edges where the surface curves, as set below.\n"
+                       "Off: uniform edge length.");
+    auto& curvature_slider = add_param_slider(sec_params, "Curvature angle", 0.f, 45.f, st.p.curvature_angle, "%.1f deg",
                      [&](float v) {
                          st.p.curvature_angle = v;
                          mark_dirty(st, now);
-                     })
-        .set_step(1.f)
+                     });
+    curvature_slider.set_step(0.5f)
         .set_tooltip("Shorten edges where the surface curves, so its normal\n"
                      "turns by at most about this angle along one edge (down to\n"
                      "the edge length / max refinement). Input facets larger than\n"
                      "the edge length are flat, so they are not refined.\n"
                      "0: uniform edge length.");
-    add_param_slider(sec_params, "Max refinement (target / shortest)", 1.f, 50.f, st.p.max_refinement, "%.1fx",
-                     [&](float v) {
-                         st.p.max_refinement = v;
-                         mark_dirty(st, now);
-                     })
-        .set_log_scale(true)
-        .set_tooltip("Curvature refinement never makes edges shorter than the\n"
-                     "target edge length divided by this. 1: no refinement.");
+    auto& refinement_slider = add_param_slider(sec_params, "Max refinement (target / shortest)", 1.f, 50.f,
+                                               st.p.max_refinement, "%.1fx", [&](float v) {
+                                                   st.p.max_refinement = v;
+                                                   mark_dirty(st, now);
+                                               });
+    refinement_slider.set_log_scale(true).set_tooltip(
+        "Curvature refinement never makes edges shorter than the\n"
+        "target edge length divided by this. 1: no refinement.");
+    curvature_slider.enabled = refinement_slider.enabled = st.p.curvature_refinement;
+    refine.on_change([&, sliders = std::array<slikui::Widget*, 2>{&curvature_slider, &refinement_slider}](bool v) {
+        st.p.curvature_refinement = v;
+        for (slikui::Widget* w : sliders) w->enabled = v;
+        mark_dirty(st, now);
+    });
     add_param_slider(sec_params, "Min vertices per feature loop", 0.f, 32.f, float(st.p.min_loop_vertices), "%.0f",
                      [&](float v) {
                          st.p.min_loop_vertices = int(v + 0.5f);
@@ -1332,6 +1364,13 @@ int main(int argc, char** argv) {
         .set_tooltip("Project vertices by walking the input surface from the\n"
                      "triangle each one is on, instead of taking the nearest\n"
                      "point anywhere. Keeps vertices on their own side of thin walls.");
+    sec_params.add<slikui::Checkbox>("Multi-threading", st.p.multithreading)
+        .on_change([&](bool v) {
+            st.p.multithreading = v;
+            mark_dirty(st, now);
+        })
+        .set_tooltip("Run the remeshing's parallel parts on 5 threads. The\n"
+                     "result is the same either way; only the time changes.");
     auto& run_row = sec_params.add<slikui::Row>();
     run_row.set_gap(8);
     run_row.add<slikui::Checkbox>("Update automatically", st.auto_remesh).on_change([&](bool v) {

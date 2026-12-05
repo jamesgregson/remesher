@@ -1,8 +1,12 @@
 #ifndef TRIMESH_MESH_H
 #define TRIMESH_MESH_H
 
-#include <map>
+#include <atomic>
+#include <cstdint>
+#include <functional>
 #include <set>
+#include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -72,6 +76,9 @@ private:
     vec3d        m_pos;
     triangle_set m_tris;
     bool         m_is_feature = false;
+    // ids of the vertices it shares a feature edge with (once marked, an
+    // edge stays listed even if later split or collapsed away)
+    std::vector<int> m_feature_nbrs;
 };
 
 class triangle {
@@ -103,8 +110,77 @@ public:
     vec3d angles() const { return triangle_angles(m_vtx[0]->pos(), m_vtx[1]->pos(), m_vtx[2]->pos()); }
 
 private:
+    friend class mesh;
     int     m_id;
     vertex* m_vtx[3];
+};
+
+// Elements by id, for ids that are handed out in increasing order and never
+// reused: a vector indexed by id, so lookup is constant time and iteration
+// visits ids in increasing order. Iterating yields (id, element) pairs, as
+// a std::map would; removed ids are skipped.
+template <class T>
+class id_table {
+public:
+    using value_type = std::pair<int, T*>;
+
+    class const_iterator {
+    public:
+        const_iterator(const std::vector<value_type>* v, size_t i) : m_v(v), m_i(i) { skip(); }
+        const value_type& operator*() const { return (*m_v)[m_i]; }
+        const value_type* operator->() const { return &(*m_v)[m_i]; }
+        const_iterator& operator++() {
+            m_i++;
+            skip();
+            return *this;
+        }
+        bool operator==(const const_iterator& o) const { return m_i == o.m_i; }
+        bool operator!=(const const_iterator& o) const { return m_i != o.m_i; }
+
+    private:
+        void skip() {
+            while (m_i < m_v->size() && !(*m_v)[m_i].second)
+                m_i++;
+        }
+        const std::vector<value_type>* m_v;
+        size_t m_i;
+    };
+
+    const_iterator begin() const { return const_iterator(&m_slots, 0); }
+    const_iterator end() const { return const_iterator(&m_slots, m_slots.size()); }
+    size_t size() const { return m_count; }
+    bool empty() const { return m_count == 0; }
+
+    T* find(int id) const {
+        return id >= 0 && size_t(id) < m_slots.size() ? m_slots[size_t(id)].second : nullptr;
+    }
+    // Inserting below the reserved size (see reserve) never reallocates,
+    // so threads may insert and erase distinct ids at once.
+    void insert(int id, T* x) {
+        if (size_t(id) >= m_slots.size())
+            m_slots.resize(size_t(id) + 1, value_type(-1, nullptr));
+        if (!m_slots[size_t(id)].second)
+            m_count++;
+        m_slots[size_t(id)] = value_type(id, x);
+    }
+    void erase(int id) {
+        if (find(id)) {
+            m_slots[size_t(id)].second = nullptr;
+            m_count--;
+        }
+    }
+    void reserve(size_t ids) {
+        if (ids > m_slots.size())
+            m_slots.resize(ids, value_type(-1, nullptr));
+    }
+    void clear() {
+        m_slots.clear();
+        m_count = 0;
+    }
+
+private:
+    std::vector<value_type> m_slots;
+    std::atomic<size_t> m_count{0};
 };
 
 // A manifold triangle mesh with adjacency, supporting local edits.
@@ -114,8 +190,8 @@ private:
 // elements (unlike pointers, whose addresses can be recycled).
 class mesh {
 public:
-    using vertex_map   = std::map<int, vertex*>;
-    using triangle_map = std::map<int, triangle*>;
+    using vertex_map   = id_table<vertex>;
+    using triangle_map = id_table<triangle>;
 
     mesh() = default;
     ~mesh();
@@ -157,6 +233,27 @@ public:
     // coords (only those that are still edges of the mesh).
     void get_mesh(std::vector<double>& coords, std::vector<int>& tris, std::vector<int>* features = nullptr) const;
 
+    // Ids for elements created on one thread while other threads change
+    // other parts of the mesh: a range of vertex ids and one of triangle
+    // ids, taken in advance (take_ids) so the ids are the same however the
+    // threads are scheduled. While a thread has one set (use_ids), the
+    // vertices and triangles it adds take their ids from it.
+    struct id_block {
+        int next_vertex = 0, end_vertex = 0;
+        int next_triangle = 0, end_triangle = 0;
+        int vertices_left() const { return end_vertex - next_vertex; }
+        int triangles_left() const { return end_triangle - next_triangle; }
+    };
+    id_block take_ids(int vertices, int triangles);
+    static void use_ids(id_block* block);
+    int next_vertex_id() const { return m_next_vertex_id; }
+
+    // Renumbers vertices and triangles 0, 1, 2, ... in their current id
+    // order, closing the gaps left by removed elements and unused ids.
+    // Orders by id are unchanged. old_to_new receives each old vertex id's
+    // new id (-1 if none).
+    void compact_ids(std::vector<int>& old_to_new);
+
     // Consistency checks, useful for debugging and tests.
     bool check_local_mesh(const vertex* v) const;
     bool check_mesh() const;
@@ -164,23 +261,12 @@ public:
     bool is_closed_manifold() const;
 
 private:
-    // a directed edge, or an undirected one when normalized, as vertex ids
-    using halfedge = std::pair<int, int>;
-
-    static halfedge halfedge_key(const vertex* a, const vertex* b) {
-        return halfedge(a->id(), b->id());
-    }
-    static halfedge edge_key(const vertex* a, const vertex* b) {
-        return halfedge(std::min(a->id(), b->id()), std::max(a->id(), b->id()));
-    }
-
     vertex_map   m_verts;
     triangle_map m_tris;
     int          m_next_vertex_id = 0;
     int          m_next_triangle_id = 0;
 
-    std::map<halfedge, triangle*> m_tri_for_edge;
-    std::set<halfedge>            m_features;
+
 };
 
 }  // namespace trimesh

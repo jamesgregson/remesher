@@ -13,6 +13,11 @@
 #include <stdexcept>
 #include <unordered_map>
 #include <unordered_set>
+#include <atomic>
+#include <condition_variable>
+#include <functional>
+#include <mutex>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -213,10 +218,30 @@ public:
     // never visited. Sets tri to the triangle the result lies on.
     vec3d closest(const vec3d& p, int& tri, const vec3d& origin) const {
         const double bound = (p - origin).length_squared() * (1.0 + 1e-9) + 1e-300;
-        std::vector<int> stack = {tri};
-        std::unordered_set<int> seen = {tri};
+        // per-thread buffers, reused across calls: the walk's stack, and a
+        // stamp per input triangle marking those seen in this call
+        thread_local std::vector<int> stack;
+        thread_local std::vector<std::uint32_t> seen_stamp;
+        thread_local std::uint32_t stamp = 0;
+        const size_t ntris = m_tris.size() / 3;
+        if (seen_stamp.size() < ntris)
+            seen_stamp.resize(ntris, 0);
+        if (++stamp == 0) {  // wrapped: clear the old marks
+            std::fill(seen_stamp.begin(), seen_stamp.end(), 0);
+            stamp = 1;
+        }
+        auto first_visit = [&](int u) {
+            if (seen_stamp[size_t(u)] == stamp)
+                return false;
+            seen_stamp[size_t(u)] = stamp;
+            return true;
+        };
+        stack.clear();
+        stack.push_back(tri);
+        first_visit(tri);
         vec3d best_q = origin;
         double best = std::numeric_limits<double>::infinity();
+        int found = tri;
         while (!stack.empty()) {
             const int t = stack.back();
             stack.pop_back();
@@ -227,14 +252,14 @@ public:
             if (d < best) {
                 best = d;
                 best_q = q;
-                m_found = t;
+                found = t;
             }
             for (int k = 0; k < 3; k++)
                 for (int u : m_vertex_tris[size_t(m_tris[3 * size_t(t) + size_t(k)])])
-                    if (seen.insert(u).second)
+                    if (first_visit(u))
                         stack.push_back(u);
         }
-        tri = m_found;
+        tri = found;
         return best_q;
     }
 
@@ -289,7 +314,6 @@ private:
     std::vector<vec3d> m_verts;
     std::vector<int> m_tris;
     std::vector<std::vector<int>> m_vertex_tris;
-    mutable int m_found = -1;
 };
 
 // Curvature-adaptive sizing (remesher_options::curvature_angle). Each
@@ -603,6 +627,142 @@ struct prepared_input {
     std::vector<double> crease_sides;
 };
 
+// The number of threads parallel loops use, the calling one included.
+constexpr size_t kThreads = 5;
+
+// Worker threads that live for the whole program and run the parallel
+// loops, so no thread is started per loop. One loop runs at a time (a
+// remesh started while another is finishing waits its turn). Work is handed
+// out in chunks from a shared counter, so faster threads take more.
+class thread_pool {
+public:
+    static thread_pool& get() {
+        static thread_pool pool(kThreads - 1);
+        return pool;
+    }
+
+    // Runs body(begin, end) over [0, n) in chunks, on the workers and the
+    // calling thread, and returns when all are done.
+    void run(size_t n, size_t chunk, const std::function<void(size_t, size_t)>& body) {
+        std::lock_guard<std::mutex> one_at_a_time(m_run);
+        {
+            std::lock_guard<std::mutex> lock(m_mutex);
+            m_body = &body;
+            m_n = n;
+            m_chunk = chunk;
+            m_next.store(0);
+            m_busy = m_workers.size();
+            m_generation++;
+        }
+        m_wake.notify_all();
+        work();
+        std::unique_lock<std::mutex> lock(m_mutex);
+        m_done.wait(lock, [this] { return m_busy == 0; });
+        m_body = nullptr;
+    }
+
+    ~thread_pool() {
+        {
+            std::lock_guard<std::mutex> lock(m_mutex);
+            m_stop = true;
+            m_generation++;
+        }
+        m_wake.notify_all();
+        for (std::thread& t : m_workers)
+            t.join();
+    }
+
+private:
+    explicit thread_pool(size_t workers) {
+        for (size_t k = 0; k < workers; k++)
+            m_workers.emplace_back([this] { loop(); });
+    }
+
+    void work() {
+        for (;;) {
+            const size_t begin = m_next.fetch_add(m_chunk);
+            if (begin >= m_n)
+                return;
+            (*m_body)(begin, std::min(m_n, begin + m_chunk));
+        }
+    }
+
+    void loop() {
+        std::uint64_t seen = 0;
+        for (;;) {
+            {
+                std::unique_lock<std::mutex> lock(m_mutex);
+                m_wake.wait(lock, [&] { return m_generation != seen; });
+                seen = m_generation;
+                if (m_stop)
+                    return;
+            }
+            work();
+            {
+                std::lock_guard<std::mutex> lock(m_mutex);
+                if (--m_busy == 0)
+                    m_done.notify_one();
+            }
+        }
+    }
+
+    std::vector<std::thread> m_workers;
+    std::mutex m_run, m_mutex;
+    std::condition_variable m_wake, m_done;
+    const std::function<void(size_t, size_t)>* m_body = nullptr;
+    size_t m_n = 0, m_chunk = 1, m_busy = 0;
+    std::atomic<size_t> m_next{0};
+    std::uint64_t m_generation = 0;
+    bool m_stop = false;
+};
+
+// Whether the remesh running on this thread may use the pool
+// (remesher_options::multithreading); set for the call by threads_scope.
+thread_local bool t_multithreading = false;
+
+struct threads_scope {
+    bool was;
+    explicit threads_scope(bool on) : was(t_multithreading) { t_multithreading = on; }
+    ~threads_scope() { t_multithreading = was; }
+};
+
+// Runs f(i) for i in [0, n) as separate tasks on the pool, however few, or
+// one after another on this thread without multithreading.
+template <class F>
+void parallel_tasks(size_t n, const F& f) {
+    if (!t_multithreading) {
+        for (size_t i = 0; i < n; i++)
+            f(i);
+        return;
+    }
+    const std::function<void(size_t, size_t)> body = [&f](size_t begin, size_t end) {
+        for (size_t i = begin; i < end; i++)
+            f(i);
+    };
+    thread_pool::get().run(n, 1, body);
+}
+
+// Runs f(i) for i in [0, n) on kThreads threads (see thread_pool), or on
+// this thread without multithreading or for small loops. f must only read
+// shared state, or write to its own slot.
+template <class F>
+void parallel_for(size_t n, const F& f) {
+    constexpr size_t kMinParallel = 2048;
+    if (!t_multithreading || n < kMinParallel || kThreads <= 1) {
+        for (size_t i = 0; i < n; i++)
+            f(i);
+        return;
+    }
+    // chunks small enough to balance the load, large enough to keep the
+    // shared counter quiet
+    const size_t chunk = std::max<size_t>(64, n / (kThreads * 16));
+    const std::function<void(size_t, size_t)> body = [&f](size_t begin, size_t end) {
+        for (size_t i = begin; i < end; i++)
+            f(i);
+    };
+    thread_pool::get().run(n, chunk, body);
+}
+
 class remesher {
 public:
     // features_only: set up just enough to find the input's features (no
@@ -810,10 +970,19 @@ private:
         return out;
     }
 
+    // Records that vertex id lies on input triangle tri. Grows the table
+    // as needed, which threads working at once must not do (see
+    // update_edges(), which sizes it in advance).
+    void set_home_tri(int id, int tri) {
+        if (size_t(id) >= m_home.size())
+            m_home.resize(size_t(id) + 1, -1);
+        m_home[size_t(id)] = tri;
+    }
+
     // the input triangle vertex v lies on, or -1 if not known
     int home(const vertex* v) const {
-        auto it = m_home.find(v->id());
-        return it == m_home.end() ? -1 : it->second;
+        const size_t id = size_t(v->id());
+        return id < m_home.size() ? m_home[id] : -1;
     }
 
     // Records the input triangle under v, just placed at its current
@@ -823,7 +992,7 @@ private:
         if (!m_opts.tracked_projection || near_tri < 0)
             return;
         m_surface.closest(v->pos(), near_tri, origin);
-        m_home[v->id()] = near_tri;
+        set_home_tri(v->id(), near_tri);
     }
 
     void build_mesh(const std::vector<double>& coords, const std::vector<int>& tris) {
@@ -852,7 +1021,7 @@ private:
         for (int i = 0; i < nverts; i++) {
             const int t = m_surface.triangle_of_vertex(i);
             if (t >= 0)
-                m_home[vtx[size_t(i)]->id()] = t;
+                set_home_tri(vtx[size_t(i)]->id(), t);
         }
 
         // triangles that would make the mesh non-manifold are dropped
@@ -895,6 +1064,8 @@ private:
                     continue;  // each interior edge once
                 if (removed.count(key_of(a->id(), b->id())) || forced.count(key_of(a->id(), b->id())))
                     continue;  // decided by the user
+                if (!m_opts.detect_features)
+                    continue;
                 // past triangles with no area, which have no normal
                 const vec3d nt = normal_past(t, a, b), nn = normal_past(n, a, b);
                 if (nt.length_squared() == 0.0 || nn.length_squared() == 0.0)
@@ -1578,51 +1749,99 @@ private:
     // being pulled off the surface (and the projection from having to
     // pull them back, which can snap them onto sharp creases).
     void smooth() {
+        // colour the vertices so that no two neighbours share a colour; the
+        // vertices of one colour move at once, each seeing its neighbours
+        // where they are, as one after another would
+        int max_id = 0;
+        for (auto& kv : m_mesh.vertices())
+            max_id = std::max(max_id, kv.first);
+        std::vector<int> colour(size_t(max_id) + 1, -1);
+        std::vector<std::vector<vertex*>> groups;
+        std::vector<char> taken;
         for (auto& kv : m_mesh.vertices()) {
             vertex* v = kv.second;
-            if (v->is_feature()) {
-                slide_along_feature(v);
-                continue;
-            }
-
-            vec3d target(0.0, 0.0, 0.0);
-            vec3d normal(0.0, 0.0, 0.0);
-            double wgt = 0.0;
-            for (triangle* t : v->triangles()) {
-                const vec3d n = t->normal();
-                const vec3d c = (t->vtx(0)->pos() + t->vtx(1)->pos() + t->vtx(2)->pos()) / 3.0;
-                const double w = smoothing_weight(t, c);
-                target += w * c;
-                normal += n;
-                wgt += w;
-            }
-            // isolated vertices (e.g. unreferenced in the input) have
-            // no neighbourhood to average over
-            if (wgt <= 0.0)
-                continue;
-            target /= wgt;
-
-            vec3d move = target - v->pos();
-            const double nn = normal.length_squared();
-            if (nn > 0.0)
-                move -= normal * (normal.dot(move) / nn);
-
-            // Projection can snap a vertex next to a crease onto the crease
-            // itself, flattening triangles it shares with vertices already
-            // there. move_is_safe rejects that; try shorter steps before
-            // giving up on the move.
-            for (double step = 1.0; step > 0.1; step *= 0.5) {
-                bool same_side;
-                int tri;
-                const vec3d p = project(v->pos() + step * move, v, normal, same_side, tri);
-                if (same_side && move_is_safe(v, p)) {
-                    v->pos() = p;
-                    if (tri >= 0)
-                        m_home[v->id()] = tri;
-                    break;
+            taken.assign(groups.size() + 1, 0);
+            for (const triangle* t : v->triangles())
+                for (int k = 0; k < 3; k++) {
+                    const int c = colour[size_t(t->vtx(k)->id())];
+                    if (c >= 0)
+                        taken[size_t(c)] = 1;
                 }
+            const int c = int(std::find(taken.begin(), taken.end(), 0) - taken.begin());
+            colour[size_t(v->id())] = c;
+            if (size_t(c) == groups.size())
+                groups.emplace_back();
+            groups[size_t(c)].push_back(v);
+        }
+
+        struct step {
+            bool moved = false;
+            vec3d to;
+            int tri = -1;
+        };
+        std::vector<step> steps;
+        for (const std::vector<vertex*>& group : groups) {
+            steps.assign(group.size(), step{});
+            parallel_for(group.size(), [&](size_t i) {
+                const vertex* v = group[i];
+                step& s = steps[i];
+                s.moved = v->is_feature() ? slide_target(v, s.to) : smooth_target(v, s.to, s.tri);
+            });
+            for (size_t i = 0; i < group.size(); i++) {
+                vertex* v = group[i];
+                const step& s = steps[i];
+                if (!s.moved)
+                    continue;
+                const vec3d was = v->pos();
+                v->pos() = s.to;
+                if (v->is_feature())
+                    set_home(v, home(v), was);
+                else if (s.tri >= 0)
+                    set_home_tri(v->id(), s.tri);
             }
         }
+    }
+
+    // Where tangential smoothing moves non-feature vertex v: towards the
+    // weighted average (see smoothing_weight) of the centroids of its
+    // triangles, within its tangent plane, projected back onto the input
+    // (tri: the input triangle it lands on, or -1). False if it stays.
+    bool smooth_target(const vertex* v, vec3d& out, int& tri) const {
+        vec3d target(0.0, 0.0, 0.0);
+        vec3d normal(0.0, 0.0, 0.0);
+        double wgt = 0.0;
+        for (triangle* t : v->triangles()) {
+            const vec3d n = t->normal();
+            const vec3d c = (t->vtx(0)->pos() + t->vtx(1)->pos() + t->vtx(2)->pos()) / 3.0;
+            const double w = smoothing_weight(t, c);
+            target += w * c;
+            normal += n;
+            wgt += w;
+        }
+        // isolated vertices (e.g. unreferenced in the input) have no
+        // neighbourhood to average over
+        if (wgt <= 0.0)
+            return false;
+        target /= wgt;
+
+        vec3d move = target - v->pos();
+        const double nn = normal.length_squared();
+        if (nn > 0.0)
+            move -= normal * (normal.dot(move) / nn);
+
+        // Projection can snap a vertex next to a crease onto the crease
+        // itself, flattening triangles it shares with vertices already
+        // there. move_is_safe rejects that; try shorter steps before giving
+        // up on the move.
+        for (double step = 1.0; step > 0.1; step *= 0.5) {
+            bool same_side;
+            const vec3d p = project(v->pos() + step * move, v, normal, same_side, tri);
+            if (same_side && move_is_safe(v, p)) {
+                out = p;
+                return true;
+            }
+        }
+        return false;
     }
 
     // Slides a feature vertex along its feature line, then snaps it back
@@ -1639,16 +1858,17 @@ private:
     // Feature-features (line ends, junctions and sharp bends) stay fixed, as
     // does any vertex whose move would flip a triangle, create a degenerate
     // one, or land on another vertex.
-    void slide_along_feature(vertex* v) {
+    // Where smoothing moves feature vertex v (see above); false if it stays.
+    bool slide_target(const vertex* v, vec3d& out) const {
         if (is_feature_feature(v))
-            return;
+            return false;
         const std::vector<vertex*> n = feature_neighbours(v);
         if (n.size() != 2)
-            return;
+            return false;
 
         vec3d tangent = n[1]->pos() - n[0]->pos();
         if (tangent.normalize() <= 0.0)
-            return;
+            return false;
         vec3d centroid(0.0, 0.0, 0.0);
         double wgt = 0.0;
         for (triangle* t : v->triangles()) {
@@ -1689,11 +1909,9 @@ private:
                 found = true;
             }
         }
-        if (found) {
-            const vec3d was = v->pos();
-            v->pos() = best;
-            set_home(v, home(v), was);
-        }
+        if (found)
+            out = best;
+        return found;
     }
 
     // True if the triangle with normal n (|n| = twice its area) and these
@@ -1748,40 +1966,198 @@ private:
                     edge_list.push_back(edge(id0, id1));
             }
         }
-
-        for (const edge& e : edge_list) {
-            // earlier operations in this pass may have removed the
-            // edge's vertices or triangles
-            vertex* a = m_mesh.find_vertex(e.first);
-            vertex* b = m_mesh.find_vertex(e.second);
-            if (!a || !b)
-                continue;
-            triangle* t0 = m_mesh.tri_for_edge(a, b);
-            triangle* t1 = m_mesh.tri_for_edge(b, a);
-            if (!t0 && !t1)
-                continue;
-            if (!t0 || !t1) {
-                // a boundary edge: split and collapsed as a feature edge
-                // when asked, never flipped
-                if (!m_opts.remesh_boundaries)
-                    continue;
-                if (!t0) {  // so that t0 = (a,b,c)
-                    std::swap(a, b);
-                    std::swap(t0, t1);
-                }
-            } else if (try_flip(a, b, t0, t1)) {
-                continue;
-            }
-
-            const double len_sq = (a->pos() - b->pos()).length_squared();
-            const double ts = target_size((a->pos() + b->pos()) / 2.0);
-
-            if (len_sq > (kSplitRatio * ts) * (kSplitRatio * ts) && try_split(a, b, t0, t1))
-                continue;
-
-            if (len_sq < (kCollapseRatio * ts) * (kCollapseRatio * ts))
-                try_collapse(a, b);
+        if (edge_list.size() < kMinPartitionedEdges) {
+            for (const edge& e : edge_list)
+                update_edge(e);
+            return;
         }
+
+        // Patches: the vertices in order along a Morton (Z-order) curve
+        // through their bounding box, cut into kPatches runs of equal size,
+        // so each patch is a compact part of the mesh.
+        const int nids = m_mesh.next_vertex_id();
+        std::vector<int> patch_of(size_t(nids), -1);
+        {
+            vec3d lo(1e300, 1e300, 1e300), hi(-1e300, -1e300, -1e300);
+            for (auto& kv : m_mesh.vertices())
+                for (int k = 0; k < 3; k++) {
+                    lo[k] = std::min(lo[k], kv.second->pos()[k]);
+                    hi[k] = std::max(hi[k], kv.second->pos()[k]);
+                }
+            std::vector<std::pair<std::uint64_t, int>> order;
+            for (auto& kv : m_mesh.vertices())
+                order.emplace_back(morton_key(kv.second->pos(), lo, hi), kv.first);
+            std::sort(order.begin(), order.end());
+            for (size_t i = 0; i < order.size(); i++)
+                patch_of[size_t(order[i].second)] = int(i * kPatches / order.size());
+        }
+        // the patch every vertex of the triangles at a and b is in, or -1
+        auto owner = [&patch_of](const vertex* a, const vertex* b) {
+            const int p = patch_of[size_t(a->id())];
+            for (const vertex* v : {a, b})
+                for (const triangle* t : v->triangles())
+                    for (int k = 0; k < 3; k++)
+                        if (patch_of[size_t(t->vtx(k)->id())] != p)
+                            return -1;
+            return p;
+        };
+
+        // An edge belongs to a patch if every vertex of the triangles at its
+        // ends does: that is all an operation on it reads or changes, so the
+        // patches can be worked on at once. Edges across patch borders,
+        // boundary edges and feature edges (feature loops share a vertex
+        // count) are left to the end.
+        std::vector<std::vector<size_t>> patch_edges(kPatches);
+        std::vector<size_t> later;
+        for (size_t i = 0; i < edge_list.size(); i++) {
+            const vertex* a = m_mesh.find_vertex(edge_list[i].first);
+            const vertex* b = m_mesh.find_vertex(edge_list[i].second);
+            const int p = m_mesh.tri_for_edge(a, b) && m_mesh.tri_for_edge(b, a) && !m_mesh.edge_is_feature(a, b)
+                              ? owner(a, b)
+                              : -1;
+            if (p >= 0)
+                patch_edges[size_t(p)].push_back(i);
+            else
+                later.push_back(i);
+        }
+
+        // ids for what each patch creates, taken in patch order so they do
+        // not depend on how the threads are scheduled: at most one new
+        // vertex per edge (a split), and a generous number of triangles
+        std::vector<mesh::id_block> ids(kPatches);
+        for (int p = 0; p < kPatches; p++) {
+            const int n = int(patch_edges[size_t(p)].size());
+            ids[size_t(p)] = m_mesh.take_ids(n, kTrianglesPerEdge * n + kMaxNewTriangles);
+            const mesh::id_block& b = ids[size_t(p)];
+            patch_of.resize(size_t(b.end_vertex), -1);
+            std::fill(patch_of.begin() + b.next_vertex, patch_of.begin() + b.end_vertex, p);
+        }
+        if (m_home.size() < size_t(m_mesh.next_vertex_id()))
+            m_home.resize(size_t(m_mesh.next_vertex_id()), -1);
+
+        // each patch in edge order, as the plain loop would; an edge whose
+        // neighbourhood has come to reach outside the patch, or that the
+        // patch's ids might not cover, is left to the end too
+        std::vector<std::vector<size_t>> deferred(kPatches);
+        parallel_tasks(size_t(kPatches), [&](size_t p) {
+            mesh::use_ids(&ids[p]);
+            for (size_t i : patch_edges[p]) {
+                const vertex* a = m_mesh.find_vertex(edge_list[i].first);
+                const vertex* b = m_mesh.find_vertex(edge_list[i].second);
+                if (!a || !b)
+                    continue;
+                if (ids[p].vertices_left() < 1 || ids[p].triangles_left() < kMaxNewTriangles ||
+                    owner(a, b) != int(p)) {
+                    deferred[p].push_back(i);
+                    continue;
+                }
+                update_edge(edge_list[i]);
+            }
+            mesh::use_ids(nullptr);
+        });
+
+        // the rest, in edge order, one at a time
+        for (const std::vector<size_t>& d : deferred)
+            later.insert(later.end(), d.begin(), d.end());
+        std::sort(later.begin(), later.end());
+        for (size_t i : later)
+            update_edge(edge_list[i]);
+
+        compact_ids();
+    }
+
+    // The patches the splits and collapses work in at once (see
+    // update_edges()), and the meshes too small to bother. Fixed, not tied
+    // to the number of threads, so the result is the same with or without
+    // multithreading.
+    static constexpr int kPatches = 10;
+    static constexpr size_t kMinPartitionedEdges = 4096;
+    // ids taken per edge of a patch for the triangles it may create, and
+    // the most one operation creates (a collapse makes as many as the
+    // removed vertex had, less two)
+    static constexpr int kTrianglesPerEdge = 6;
+    static constexpr int kMaxNewTriangles = 64;
+
+    // Position along a Morton (Z-order) curve through box [lo, hi].
+    static std::uint64_t morton_key(const vec3d& p, const vec3d& lo, const vec3d& hi) {
+        std::uint64_t key = 0;
+        std::uint32_t c[3];
+        for (int k = 0; k < 3; k++) {
+            const double extent = hi[k] - lo[k];
+            const double t = extent > 0.0 ? (p[k] - lo[k]) / extent : 0.0;
+            c[k] = std::uint32_t(std::clamp(t, 0.0, 1.0) * double((1u << 21) - 1));
+        }
+        for (int bit = 20; bit >= 0; bit--)
+            for (int k = 0; k < 3; k++)
+                key = (key << 1) | ((c[k] >> bit) & 1u);
+        return key;
+    }
+
+    // Renumbers the mesh's vertices and triangles densely (see
+    // mesh::compact_ids) and everything that holds vertex ids with them.
+    void compact_ids() {
+        std::vector<int> to;
+        m_mesh.compact_ids(to);
+        auto map = [&to](int id) { return size_t(id) < to.size() ? to[size_t(id)] : -1; };
+        std::vector<int> home(m_mesh.vertices().size(), -1);
+        for (size_t id = 0; id < m_home.size() && id < to.size(); id++)
+            if (to[id] >= 0)
+                home[size_t(to[id])] = m_home[id];
+        m_home = std::move(home);
+        std::unordered_map<int, int> loop_of;
+        for (const auto& [id, loop] : m_loop_of)
+            if (map(id) >= 0)
+                loop_of[map(id)] = loop;
+        m_loop_of = std::move(loop_of);
+        for (std::unordered_set<int>* ids : {&m_feature_features, &m_junctions}) {
+            std::unordered_set<int> next;
+            for (int id : *ids)
+                if (map(id) >= 0)
+                    next.insert(map(id));
+            *ids = std::move(next);
+        }
+        std::set<std::pair<int, int>> forced;
+        for (const auto& [a, b] : m_forced)
+            if (map(a) >= 0 && map(b) >= 0)
+                forced.insert({std::min(map(a), map(b)), std::max(map(a), map(b))});
+        m_forced = std::move(forced);
+        m_crease_normals.clear();  // read only when the remesher is set up
+    }
+
+    // Flips, splits or collapses edge e as needed to improve valence and
+    // move towards the target edge length.
+    void update_edge(const edge& e) {
+        // earlier operations in this pass may have removed the edge's
+        // vertices or triangles
+        vertex* a = m_mesh.find_vertex(e.first);
+        vertex* b = m_mesh.find_vertex(e.second);
+        if (!a || !b)
+            return;
+        triangle* t0 = m_mesh.tri_for_edge(a, b);
+        triangle* t1 = m_mesh.tri_for_edge(b, a);
+        if (!t0 && !t1)
+            return;
+        if (!t0 || !t1) {
+            // a boundary edge: split and collapsed as a feature edge when
+            // asked, never flipped
+            if (!m_opts.remesh_boundaries)
+                return;
+            if (!t0) {  // so that t0 = (a,b,c)
+                std::swap(a, b);
+                std::swap(t0, t1);
+            }
+        } else if (try_flip(a, b, t0, t1)) {
+            return;
+        }
+
+        const double len_sq = (a->pos() - b->pos()).length_squared();
+        const double ts = target_size((a->pos() + b->pos()) / 2.0);
+
+        if (len_sq > (kSplitRatio * ts) * (kSplitRatio * ts) && try_split(a, b, t0, t1))
+            return;
+
+        if (len_sq < (kCollapseRatio * ts) * (kCollapseRatio * ts))
+            try_collapse(a, b);
     }
 
     // Flips edge (a,b) to (c,d) if the quad formed by its two triangles is
@@ -1789,6 +2165,11 @@ private:
     // minimum angle) and it creates no fold or new feature edge. Returns
     // true if the edge was flipped.
     bool try_flip(vertex* a, vertex* b, triangle* t0, triangle* t1) {
+        return valence_flip_ok(a, b, t0, t1) && flip_edge(a, b);
+    }
+
+    // Whether try_flip() would flip edge (a,b). Only reads the mesh.
+    bool valence_flip_ok(vertex* a, vertex* b, triangle* t0, triangle* t1) const {
         vertex* c = t0->other(a, b);
         vertex* d = t1->other(a, b);
 
@@ -1821,10 +2202,7 @@ private:
         should_flip &= init_L2 > final_L2 && newminangle > 5 * pi / 180.0;
         if (a->is_feature() || b->is_feature())
             should_flip &= newminangle > oldminangle;
-        if (!should_flip || !flip_keeps_shape(a, b, c, d))
-            return false;
-
-        return update_mesh_guarded({t0, t1}, {a, d, c, b, c, d});
+        return should_flip && flip_keeps_shape(a, b, c, d);
     }
 
     // Splits edge (a,b) at its midpoint, projected onto the input surface,
@@ -1833,12 +2211,33 @@ private:
     bool try_split(vertex* a, vertex* b, triangle* t0, triangle* t1) {
         if (!t1)
             return try_split_boundary(a, b, t0);
+        const split_plan plan = plan_split(a, b, t0, t1);
+        if (!plan.eligible)
+            return false;
+        if (plan.ok)
+            apply_split(a, b, t0, t1, plan);
+        return true;
+    }
+
+    // Where try_split() puts the new vertex on interior edge (a,b), found
+    // without changing anything.
+    struct split_plan {
+        bool eligible = false;  // the edge may be split at all
+        bool ok = false;        // and a position was found
+        bool feature = false;
+        vec3d pos, projected;
+        int tri = -1;  // the input triangle of the projection, or -1
+    };
+    split_plan plan_split(const vertex* a, const vertex* b, const triangle* t0, const triangle* t1) const {
+        split_plan plan;
         const bool is_feature_edge = m_mesh.edge_is_feature(a, b);
         if (is_feature_edge && !m_opts.refine_features)
-            return false;
+            return plan;
+        plan.eligible = true;
+        plan.feature = is_feature_edge;
 
-        vertex* c = t0->other(a, b);
-        vertex* d = t1->other(a, b);
+        const vertex* c = t0->other(a, b);
+        const vertex* d = t1->other(a, b);
         const vec3d mid = (a->pos() + b->pos()) * 0.5;
         vec3d pos = mid;
         int tri = -1;
@@ -1873,9 +2272,24 @@ private:
         // midpoint, and don't split if that fails too.
         if (!split_keeps_orientation(a, b, c, d, t0, t1, pos)) {
             if (!split_keeps_orientation(a, b, c, d, t0, t1, mid))
-                return false;
+                return plan;
             pos = mid;
         }
+        plan.ok = true;
+        plan.pos = pos;
+        plan.projected = projected;
+        plan.tri = tri;
+        return plan;
+    }
+
+    // Splits interior edge (a,b) as planned (plan.ok).
+    void apply_split(vertex* a, vertex* b, triangle* t0, triangle* t1, const split_plan& plan) {
+        vertex* c = t0->other(a, b);
+        vertex* d = t1->other(a, b);
+        const bool is_feature_edge = plan.feature;
+        const vec3d& pos = plan.pos;
+        const vec3d& projected = plan.projected;
+        const int tri = plan.tri;
         vertex* m = m_mesh.add_vertex(pos);
 
         if (update_mesh_guarded({t0, t1}, {a, m, c, a, d, m, b, m, d, b, c, m})) {
@@ -1890,13 +2304,12 @@ private:
             }
             // the walk's triangle is only right if pos is still its result
             if (tri >= 0 && (pos - projected).length_squared() == 0.0)
-                m_home[m->id()] = tri;
+                set_home_tri(m->id(), tri);
             else
                 set_home(m, home(a), a->pos());
         } else {
             m_mesh.remove_vertex(m);
         }
-        return true;
     }
 
     // Splits boundary edge (a,b) of triangle t0 = (a,b,c) at a point on the
@@ -2036,7 +2449,7 @@ private:
             return false;
         }
         if (tri >= 0)
-            m_home[a->id()] = tri;
+            set_home_tri(a->id(), tri);
         m_mesh.remove_vertex(b);
         return true;
     }
@@ -2282,30 +2695,13 @@ private:
     // Smoothing, collapses and vertex removal can all leave diagonals across
     // the curvature; this runs last in each iteration.
     void align_diagonals() {
-        for (int pass = 0; pass < 3; pass++) {
-            std::vector<edge> edge_list;
-            for (auto& kv : m_mesh.triangles()) {
-                triangle* tri = kv.second;
-                for (int j = 0; j < 3; j++) {
-                    const int id0 = tri->vtx(j)->id();
-                    const int id1 = tri->vtx((j + 1) % 3)->id();
-                    if (id0 < id1)
-                        edge_list.push_back(edge(id0, id1));
-                }
-            }
-            int flips = 0;
-            for (const edge& e : edge_list) {
-                vertex* a = m_mesh.find_vertex(e.first);
-                vertex* b = m_mesh.find_vertex(e.second);
-                if (a && b && try_align_flip(a, b))
-                    flips++;
-            }
-            if (flips == 0)
-                break;
-        }
+        flip_in_parallel([this](vertex* a, vertex* b) { return align_flip_ok(a, b); }, 3);
     }
 
-    bool try_align_flip(vertex* a, vertex* b) {
+    bool try_align_flip(vertex* a, vertex* b) { return align_flip_ok(a, b) && flip_edge(a, b); }
+
+    // Whether try_align_flip() would flip edge (a,b). Only reads the mesh.
+    bool align_flip_ok(vertex* a, vertex* b) const {
         if (m_mesh.edge_is_feature(a, b))
             return false;
         triangle* t0 = m_mesh.tri_for_edge(a, b);
@@ -2321,29 +2717,60 @@ private:
         const double new_min = std::min(min_triangle_angle(pa, pd, pc), min_triangle_angle(pb, pc, pd));
         if (new_min < std::min(m_opts.align_min_angle * pi / 180.0, old_min))
             return false;
-        if (!(alignment_gain(a, b, c, d) > kAlignTolerance) || !flip_keeps_shape(a, b, c, d))
-            return false;
-        return flip_edge(a, b);
+        return alignment_gain(a, b, c, d) > kAlignTolerance && flip_keeps_shape(a, b, c, d);
     }
 
     void flip_for_angles() {
-        for (int pass = 0; pass < 10; pass++) {
+        flip_in_parallel([this](vertex* a, vertex* b) { return angle_flip_ok(a, b); }, 10);
+    }
+
+    // Flips the edges ok(a, b) accepts, pass by pass, until a pass flips
+    // nothing or max_passes are done. Each pass tests every edge at once on
+    // several threads (ok only reads the mesh), then makes the accepted
+    // flips in edge order, skipping any whose quad shares a vertex with a
+    // quad already flipped in the pass: a flip's test reads only its quad's
+    // vertices and the triangles on the quad's edges, so flips with
+    // vertex-disjoint quads cannot change each other's outcome. Skipped
+    // edges are tested again in the next pass.
+    template <class Ok>
+    void flip_in_parallel(const Ok& ok, int max_passes) {
+        for (int pass = 0; pass < max_passes; pass++) {
             std::vector<edge> edge_list;
+            int max_id = 0;
             for (auto& kv : m_mesh.triangles()) {
                 triangle* tri = kv.second;
                 for (int j = 0; j < 3; j++) {
                     const int id0 = tri->vtx(j)->id();
                     const int id1 = tri->vtx((j + 1) % 3)->id();
+                    max_id = std::max(max_id, id0);
                     if (id0 < id1)
                         edge_list.push_back(edge(id0, id1));
                 }
             }
+            std::vector<char> accepted(edge_list.size(), 0);
+            parallel_for(edge_list.size(), [&](size_t i) {
+                vertex* a = m_mesh.find_vertex(edge_list[i].first);
+                vertex* b = m_mesh.find_vertex(edge_list[i].second);
+                accepted[i] = a && b && ok(a, b);
+            });
+            std::vector<char> used(size_t(max_id) + 1, 0);
             int flips = 0;
-            for (const edge& e : edge_list) {
-                vertex* a = m_mesh.find_vertex(e.first);
-                vertex* b = m_mesh.find_vertex(e.second);
-                if (a && b && try_angle_flip(a, b))
+            for (size_t i = 0; i < edge_list.size(); i++) {
+                if (!accepted[i])
+                    continue;
+                vertex* a = m_mesh.find_vertex(edge_list[i].first);
+                vertex* b = m_mesh.find_vertex(edge_list[i].second);
+                triangle* t0 = m_mesh.tri_for_edge(a, b);
+                triangle* t1 = m_mesh.tri_for_edge(b, a);
+                vertex* c = t0->other(a, b);
+                vertex* d = t1->other(a, b);
+                if (used[size_t(a->id())] || used[size_t(b->id())] || used[size_t(c->id())] || used[size_t(d->id())])
+                    continue;
+                if (flip_edge(a, b)) {
                     flips++;
+                    for (const vertex* v : {a, b, c, d})
+                        used[size_t(v->id())] = 1;
+                }
             }
             if (flips == 0)
                 break;
@@ -2352,7 +2779,10 @@ private:
 
     // Flips edge (a,b), shared by (a,b,c) and (b,a,d), to (c,d) under the
     // conditions described at flip_for_angles().
-    bool try_angle_flip(vertex* a, vertex* b) {
+    bool try_angle_flip(vertex* a, vertex* b) { return angle_flip_ok(a, b) && flip_edge(a, b); }
+
+    // Whether try_angle_flip() would flip edge (a,b). Only reads the mesh.
+    bool angle_flip_ok(vertex* a, vertex* b) const {
         if (m_mesh.edge_is_feature(a, b))
             return false;
         triangle* t0 = m_mesh.tri_for_edge(a, b);
@@ -2391,9 +2821,7 @@ private:
 
         // angle flips repair thin triangles, so they aren't held to the
         // alignment test; the alignment pass runs after them
-        if (!flip_keeps_shape(a, b, c, d, false))
-            return false;
-        return update_mesh_guarded({t0, t1}, {a, d, c, b, c, d});
+        return flip_keeps_shape(a, b, c, d, false);
     }
 
     // How much better diagonal (c,d) follows the input's curvature than
@@ -2692,7 +3120,7 @@ private:
     input_surface                             m_surface;
     sizing_field                              m_sizing;
     curvature_field                           m_curvature;
-    std::unordered_map<int, int>              m_home;  // vertex id -> input triangle (tracked projection)
+    std::vector<int>                          m_home;  // vertex id -> input triangle (tracked projection), -1 if unknown
     feature_lines                             m_feature_lines;
     // label_features(): for each crease kept, keyed (a, b) with a->b in the
     // triangle on the first side, the normals of the surface on its sides
@@ -2788,6 +3216,7 @@ void select_features(const remesher_options& options,
                      const std::vector<double>& coords, const std::vector<int>& tris,
                      feature_selection& out) {
     check_options(options);
+    const threads_scope threads(options.multithreading);
     std::vector<double> in_coords;
     std::vector<int> in_tris, old_to_new;
     merge_stage(options, coords, tris, in_coords, in_tris, old_to_new);
@@ -2810,6 +3239,7 @@ void remesh(const remesher_options& options,
             const std::vector<double>& coords, const std::vector<int>& tris, const feature_selection& selection,
             std::vector<double>& out_coords, std::vector<int>& out_tris, std::vector<int>& out_features) {
     check_options(options);
+    const threads_scope threads(options.multithreading);
     prepared_input in;
     std::vector<int> old_to_new;
     merge_stage(options, coords, tris, in.coords, in.tris, old_to_new);

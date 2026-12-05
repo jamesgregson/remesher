@@ -112,6 +112,17 @@ struct remesher_options {
     // remain, so creases along it are still found.
     bool flip_zero_area = true;
 
+    // Whether creases are selected from the input's dihedral angles
+    // (feature_angle, feature_strip_width, min_feature_length). Off: the
+    // features are the boundary edges and added_features only.
+    bool detect_features = true;
+
+    // Run the remeshing's parallel parts on 5 threads (a pool shared by
+    // the whole program, used by one remesh at a time). Off: everything runs
+    // on the calling thread, so many remeshes can run side by side, e.g. a
+    // batch on threads of the caller's own. The result is the same either way.
+    bool multithreading = false;
+
     // Before remeshing, flip edges between coplanar input triangles where
     // that raises the smallest angle of the pair (see flip_planar_edges()).
     // This removes slivers on flat faces without changing the shape, so

@@ -86,7 +86,9 @@ namespace geom {
         // Closest point to p on the mesh, searching triangles within size of
         // p. Returns p itself (and a zero normal) if no triangle is in range.
         real3 operator()( const real3 &p, const real size, real3 &n ) const {
-            std::vector<int> tris;
+            // reused per thread: no allocation per query
+            thread_local std::vector<int> tris;
+            tris.clear();
             real3 minim( p[0]-size, p[1]-size, p[2]-size );
             real3 maxim( p[0]+size, p[1]+size, p[2]+size );
             m_octree.get_items_overlapping_aabb( minim, maxim, tris );
