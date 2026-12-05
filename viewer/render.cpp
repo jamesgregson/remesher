@@ -519,7 +519,9 @@ gpu_mesh& gpu_mesh::operator=(gpu_mesh&& o) noexcept {
         tri_smooth_ = o.tri_smooth_;
         wire_ = o.wire_;
         feat_ = o.feat_;
-        o.tri_ = o.tri_smooth_ = o.wire_ = o.feat_ = buffer{};
+        bnd_ = o.bnd_;
+        hl_ = o.hl_;
+        o.tri_ = o.tri_smooth_ = o.wire_ = o.feat_ = o.bnd_ = o.hl_ = buffer{};
         for (int k = 0; k < kDegeneracyKinds; k++) {
             degen_lines_[k] = o.degen_lines_[k];
             degen_markers_[k] = o.degen_markers_[k];
@@ -565,6 +567,8 @@ void gpu_mesh::release() {
     free(tri_smooth_);
     free(wire_);
     free(feat_);
+    free(bnd_);
+    free(hl_);
     for (int k = 0; k < kDegeneracyKinds; k++) {
         free(degen_lines_[k]);
         free(degen_markers_[k]);
@@ -683,13 +687,25 @@ void gpu_mesh::set_surface(const mesh_data& m, const double origin[3]) {
     upload(wire_, w.data(), w.size(), line_components, 3);
 }
 
-void gpu_mesh::set_features(const mesh_data& m, const edge_list& features, const double origin[3]) {
-    const std::vector<float> f = thick_line_vertices(m, features, find_edge_normals(m), origin);
+void gpu_mesh::set_features(const mesh_data& m, const edge_list& creases, const edge_list& boundaries,
+                            const double origin[3]) {
+    const edge_normals normals = find_edge_normals(m);
     int thick_components[] = {3, 3, 1, 3, 3};
+    const std::vector<float> f = thick_line_vertices(m, creases, normals, origin);
     upload(feat_, f.data(), f.size(), thick_components, 5);
+    const std::vector<float> b = thick_line_vertices(m, boundaries, normals, origin);
+    upload(bnd_, b.data(), b.size(), thick_components, 5);
+    edge_list features = creases;
+    features.insert(features.end(), boundaries.begin(), boundaries.end());
     const std::vector<float> s = smooth_vertices(m, features, origin);
     int tri_components[] = {3, 3};
     upload(tri_smooth_, s.data(), s.size(), tri_components, 2);
+}
+
+void gpu_mesh::set_highlight(const mesh_data& m, const edge_list& edges, const double origin[3]) {
+    int thick_components[] = {3, 3, 1, 3, 3};
+    const std::vector<float> v = thick_line_vertices(m, edges, edge_normals{}, origin);
+    upload(hl_, v.data(), v.size(), thick_components, 5);
 }
 
 void gpu_mesh::set_degeneracies(const mesh_data& m, const degeneracy_report& report, const double origin[3]) {
@@ -722,6 +738,11 @@ void gpu_mesh::set_valence(const mesh_data& m, const valence_report& report, con
         for (int v : *lists[k]) push_point(points, m, v, origin);
         upload(valence_[k], points.data(), points.size(), components, 1);
     }
+}
+
+const float* boundary_color() {
+    static const float color[3] = {0.95f, 0.95f, 0.95f};  // white
+    return color;
 }
 
 const float* feature_color() {
@@ -836,23 +857,43 @@ void renderer::draw(const gpu_mesh& mesh, const camera& cam, int x, int y, int w
             glBindVertexArray(mesh.wire_.vao);
             glDrawArrays(GL_LINES, 0, mesh.wire_.count);
         }
-        if (style.features && mesh.feat_.count) {
-            // a dark outline, then the line itself, so it reads against
-            // the surface and the wireframe
+        // creases and boundary edges: a dark outline, then the line
+        // itself, so it reads against the surface and the wireframe
+        const struct {
+            bool on;
+            const gpu_mesh::buffer& buf;
+            const float* rgb;
+        } thick[2] = {{style.features, mesh.feat_, feature_color()}, {style.boundaries, mesh.bnd_, boundary_color()}};
+        for (const auto& line : thick) {
+            if (!line.on || !line.buf.count) continue;
             glUseProgram(thick_prog_);
             glUniformMatrix4fv(tu_.proj, 1, GL_FALSE, proj.m);
             glUniformMatrix4fv(tu_.view, 1, GL_FALSE, view.m);
             glUniform2f(tu_.viewport, float(w), float(h));
             glUniform1i(tu_.back_only, back_only);
-            glBindVertexArray(mesh.feat_.vao);
-            glUniform4f(tu_.color, 0.10f, 0.04f, 0.0f, 0.85f);
+            glBindVertexArray(line.buf.vao);
+            glUniform4f(tu_.color, 0.06f, 0.04f, 0.02f, 0.85f);
             glUniform1f(tu_.width, style.feature_width + 2.f * style.feature_outline);
-            glDrawArrays(GL_TRIANGLES, 0, mesh.feat_.count);
-            glUniform4f(tu_.color, feature_color()[0], feature_color()[1], feature_color()[2], 1.f);
+            glDrawArrays(GL_TRIANGLES, 0, line.buf.count);
+            glUniform4f(tu_.color, line.rgb[0], line.rgb[1], line.rgb[2], 1.f);
             glUniform1f(tu_.width, style.feature_width);
-            glDrawArrays(GL_TRIANGLES, 0, mesh.feat_.count);
-            glUseProgram(line_prog_);
+            glDrawArrays(GL_TRIANGLES, 0, line.buf.count);
         }
+        // the edit a click would make, over everything
+        if (style.highlight && mesh.hl_.count) {
+            glDisable(GL_DEPTH_TEST);
+            glUseProgram(thick_prog_);
+            glUniformMatrix4fv(tu_.proj, 1, GL_FALSE, proj.m);
+            glUniformMatrix4fv(tu_.view, 1, GL_FALSE, view.m);
+            glUniform2f(tu_.viewport, float(w), float(h));
+            glUniform1i(tu_.back_only, 0);
+            glBindVertexArray(mesh.hl_.vao);
+            glUniform4f(tu_.color, style.highlight_color[0], style.highlight_color[1], style.highlight_color[2], 1.f);
+            glUniform1f(tu_.width, style.feature_width);
+            glDrawArrays(GL_TRIANGLES, 0, mesh.hl_.count);
+            glEnable(GL_DEPTH_TEST);
+        }
+        glUseProgram(line_prog_);
 
         // degenerate triangles: outlines, then markers at their centres.
         // Markers behind the surface are drawn dimmed so hidden problems

@@ -85,15 +85,19 @@ public:
     // Uploads the triangles (flat shaded) and their edges. Positions are
     // stored relative to origin to keep float precision near the model.
     void set_surface(const mesh_data& m, const double origin[3]);
-    // Uploads the feature edges, and the triangles again with smooth
+    // Uploads the feature edges, split into creases and boundary edges
+    // (drawn in different colours), and the triangles again with smooth
     // normals: each corner's normal averages the triangles around its vertex
     // that can be reached without crossing a feature, boundary or
     // non-manifold edge, so creases stay sharp.
-    void set_features(const mesh_data& m, const edge_list& features, const double origin[3]);
+    void set_features(const mesh_data& m, const edge_list& creases, const edge_list& boundaries,
+                      const double origin[3]);
     // outlines and centre markers for each kind of degenerate triangle
     void set_degeneracies(const mesh_data& m, const degeneracy_report& report, const double origin[3]);
     // markers on vertices with valence below 6 and above 6
     void set_valence(const mesh_data& m, const valence_report& report, const double origin[3]);
+    // edges to highlight (the edit a click would make), drawn over everything
+    void set_highlight(const mesh_data& m, const edge_list& edges, const double origin[3]);
     bool empty() const { return tri_.count == 0; }
     void release();
 
@@ -109,7 +113,9 @@ private:
     buffer tri_;         // position + face normal per corner
     buffer tri_smooth_;  // position + smoothed normal per corner
     buffer wire_;  // GL_LINES: position, two face normals
-    buffer feat_;  // GL_TRIANGLES: screen-space quads per edge (see kThickLineVs)
+    buffer feat_;  // GL_TRIANGLES: screen-space quads per crease edge (see kThickLineVs)
+    buffer bnd_;   // the same for boundary edges
+    buffer hl_;    // the same for highlighted edges
     buffer degen_lines_[kDegeneracyKinds];    // GL_LINES: position, the face normal twice
     buffer degen_markers_[kDegeneracyKinds];  // GL_POINTS: position, the face normal twice
     buffer valence_[2];                        // GL_POINTS positions: below 6, above 6
@@ -125,11 +131,17 @@ const float* valence_color(bool high);
 // Colour (RGB, 0-1) of feature edges.
 const float* feature_color();
 
+// Colour (RGB, 0-1) of boundary edges.
+const float* boundary_color();
+
 struct draw_style {
     float color[3] = {0.75f, 0.78f, 0.82f};
     bool smooth = false;  // smooth normals instead of face normals
     bool wireframe = true;
     bool features = true;
+    bool boundaries = true;
+    bool highlight = false;
+    float highlight_color[3] = {1.f, 1.f, 1.f};
     float feature_width = 3.f;    // pixels
     float feature_outline = 1.f;  // pixels of dark outline on each side
     bool degeneracies[kDegeneracyKinds] = {};

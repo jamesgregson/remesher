@@ -16,6 +16,7 @@
 #include <chrono>
 #include <cmath>
 #include <functional>
+#include <map>
 #include <set>
 #include <cstdio>
 #include <filesystem>
@@ -56,8 +57,11 @@ struct remesh_result {
 // progress callback throws at the start of the next iteration.
 class remesh_job {
 public:
-    remesh_job(std::shared_ptr<const mesh_data> input, trimesh::remesher_options opts) {
-        thread_ = std::thread([this, input = std::move(input), opts]() mutable { run(*input, std::move(opts)); });
+    remesh_job(std::shared_ptr<const mesh_data> input, std::shared_ptr<const trimesh::feature_selection> selection,
+               trimesh::remesher_options opts) {
+        thread_ = std::thread([this, input = std::move(input), selection = std::move(selection), opts]() mutable {
+            run(*input, *selection, std::move(opts));
+        });
     }
     ~remesh_job() {
         cancel();
@@ -80,7 +84,7 @@ public:
 private:
     struct cancelled {};
 
-    void run(const mesh_data& in, trimesh::remesher_options opts) {
+    void run(const mesh_data& in, const trimesh::feature_selection& selection, trimesh::remesher_options opts) {
         opts.progress = [this](int i, int n) {
             if (cancel_) throw cancelled{};
             total_ = n;
@@ -88,7 +92,8 @@ private:
         };
         const auto t0 = std::chrono::steady_clock::now();
         try {
-            trimesh::remesh(opts, in.coords, in.tris, result_.mesh.coords, result_.mesh.tris, result_.features);
+            trimesh::remesh(opts, in.coords, in.tris, selection, result_.mesh.coords, result_.mesh.tris,
+                            result_.features);
         } catch (const cancelled&) {
             result_.cancelled = true;
         } catch (const std::exception& e) {
@@ -121,6 +126,7 @@ struct params {
     float min_feature_length = 1.0f;   // fraction of the target edge length
     bool refine_features = true;
     bool coarsen_features = true;
+    bool remesh_boundaries = false;
     bool merge_vertices = false;
     bool align_diagonals = true;
     float align_min_angle = 30.f;
@@ -137,15 +143,36 @@ struct params {
 // What is drawn over one view's mesh.
 struct view_overlays {
     bool features = true;
+    bool boundaries = true;
     bool degeneracy[kDegeneracyKinds] = {true, true, true, true};
     bool valence[2] = {false, false};  // below 6, above 6
     bool back_faces_only = false;      // cull front faces to see inside
 };
 
+// The settings feature selection (trimesh::select_features) depends on: its
+// criteria, and the edge length scale its filters are measured in.
+struct selection_settings {
+    float feature_angle = 0, strip_width = 0, min_feature_length = 0;
+    bool merge = false;
+    float size = 0, curvature_angle = 0, max_refinement = 0;
+    bool operator==(const selection_settings&) const = default;
+};
+
+// The features selected on the loaded mesh and the settings used.
+struct selection_run {
+    std::shared_ptr<const trimesh::feature_selection> selection;
+    selection_settings with;
+};
+
 struct app_state {
-    // input
+    // input: the mesh as loaded, which the input view shows; features are
+    // selected and edited on its edges
     std::string input_path;
     std::shared_ptr<const mesh_data> input;
+    std::shared_ptr<const selection_run> selected;
+    // the features remeshing uses: those selected, with the hand edits made
+    // since (canonical vertex pairs of the loaded mesh)
+    std::set<edge_key> features;
     bounds box;
     quality_stats input_quality;
     gpu_mesh input_gpu;
@@ -159,15 +186,22 @@ struct app_state {
 
     // overlays drawn on each view, set from its pop-over: 0 input, 1 remeshed
     // The input starts with zero-area caps, thin caps and needles hidden.
-    view_overlays overlays[2] = {{true, {true, false, false, false}}, {}};
+    view_overlays overlays[2] = {{true, true, {true, false, false, false}}, {}};
 
-    // hand edits to the input's features, as canonical vertex pairs (see
-    // feature_editor), passed to the remesher as added_features and
-    // removed_features
+    // hand edits to the input's features, as canonical vertex pairs of the
+    // loaded mesh (see feature_editor): passed to every preparation as
+    // added_features and removed_features, so they outlast any settings
+    // change; only loading another mesh clears them
     std::set<edge_key> added_features, removed_features;
-    std::vector<std::pair<std::set<edge_key>, std::set<edge_key>>> edit_history;  // for Undo
+    struct edit_state {
+        std::set<edge_key> added, removed, features;
+        std::shared_ptr<const selection_run> selected;
+    };
+    std::vector<edit_state> edit_history;  // for Undo
     bool last_click_edited = false;  // the last click in the input view made an edit
-    std::set<edge_key> input_features;  // as found with the edits, for picking
+    // the edges a click where the pointer is would change, highlighted
+    edge_list highlighted;
+    bool highlight_adds = false;  // they would become features
     feature_editor editor;
 
     // controls
@@ -185,6 +219,7 @@ struct app_state {
     double dirty_since = 0;
     bool features_dirty = false;
     bool ui_dirty = true;
+    bool confirm_open = false;  // a dialog asking before discarding the edits is up
 
     // degenerate triangle highlighting
     float thin_angle = 20.f;  // degrees; smaller minimum angles count as caps/needles
@@ -245,6 +280,7 @@ trimesh::remesher_options make_options(const app_state& st) {
     o.min_feature_length = st.p.min_feature_length;
     o.refine_features = st.p.refine_features;
     o.coarsen_features = st.p.coarsen_features;
+    o.remesh_boundaries = st.p.remesh_boundaries;
     o.merge_vertices = st.p.merge_vertices;
     o.align_diagonals = st.p.align_diagonals;
     o.align_min_angle = st.p.align_min_angle;
@@ -256,19 +292,64 @@ trimesh::remesher_options make_options(const app_state& st) {
     o.remove_valence4 = st.p.remove_valence4;
     o.tracked_projection = st.p.tracked_projection;
     o.remove_valence3 = st.p.remove_valence3;
-    for (const edge_key& e : st.added_features) o.added_features.insert(o.added_features.end(), {e.first, e.second});
-    for (const edge_key& e : st.removed_features)
-        o.removed_features.insert(o.removed_features.end(), {e.first, e.second});
     return o;
 }
 
+selection_settings current_selection_settings(const app_state& st) {
+    selection_settings s;
+    s.feature_angle = st.p.feature_angle;
+    s.strip_width = st.p.feature_strip_width;
+    s.min_feature_length = st.p.min_feature_length;
+    s.merge = st.p.merge_vertices;
+    s.size = st.p.size;
+    s.curvature_angle = st.p.curvature_angle;
+    s.max_refinement = st.p.max_refinement;
+    return s;
+}
+
+int edit_count(const app_state& st) { return int(st.added_features.size() + st.removed_features.size()); }
+
+// Selects the features on the loaded mesh with the current settings, with
+// the hand edits applied. Returns an error message, if any.
+std::string select_now(app_state& st) {
+    if (!st.input) return {};
+    trimesh::remesher_options o = make_options(st);
+    for (const edge_key& e : st.added_features) o.added_features.insert(o.added_features.end(), {e.first, e.second});
+    for (const edge_key& e : st.removed_features)
+        o.removed_features.insert(o.removed_features.end(), {e.first, e.second});
+    auto sel = std::make_shared<trimesh::feature_selection>();
+    try {
+        trimesh::select_features(o, st.input->coords, st.input->tris, *sel);
+    } catch (const std::exception& e) {
+        return std::string("Selecting features failed: ") + e.what();
+    }
+    st.features.clear();
+    for (size_t i = 0; i + 1 < sel->features.size(); i += 2)
+        st.features.insert(make_edge_key(sel->features[i], sel->features[i + 1]));
+    auto run = std::make_shared<selection_run>();
+    run->selection = std::move(sel);
+    run->with = current_selection_settings(st);
+    st.selected = std::move(run);
+    st.features_dirty = true;
+    st.dirty = true;
+    st.dirty_since = -1e9;  // remesh straight away
+    st.ui_dirty = true;
+    return {};
+}
+
 void start_remesh(app_state& st) {
-    if (!st.input) return;
+    if (!st.input || !st.selected) return;
     if (st.job) {
         st.job->cancel();
         st.cancelled_jobs.push_back(std::move(st.job));
     }
-    st.job = std::make_unique<remesh_job>(st.input, make_options(st));
+    // the selection with the features as edited since
+    auto sel = std::make_shared<trimesh::feature_selection>(*st.selected->selection);
+    sel->features.clear();
+    for (const edge_key& e : st.features) sel->features.insert(sel->features.end(), {e.first, e.second});
+    sel->added.clear();
+    for (const edge_key& e : st.added_features) sel->added.insert(sel->added.end(), {e.first, e.second});
+    st.job = std::make_unique<remesh_job>(st.input, std::move(sel), make_options(st));
     st.dirty = false;
     st.ui_dirty = true;
 }
@@ -286,24 +367,34 @@ void mark_dirty(app_state& st, double now) {
     st.ui_dirty = true;
 }
 
-// Adds (add = true) or removes edge e from the input's features, as an
-// edit on top of what the remesher finds.
+// Makes edge e of the loaded mesh (canonical vertices) a feature (add =
+// true) or not, in the features remeshing uses, and records the edit so a
+// later selection applies it again.
 void set_feature(app_state& st, const edge_key& e, bool add) {
-    std::set<edge_key>& undo = add ? st.removed_features : st.added_features;
-    std::set<edge_key>& doo = add ? st.added_features : st.removed_features;
-    if (undo.erase(e)) return;
-    // already as asked without an edit: nothing to record
-    if (st.input_features.count(e) == size_t(add)) return;
-    doo.insert(e);
+    (add ? st.removed_features : st.added_features).erase(e);
+    (add ? st.added_features : st.removed_features).insert(e);
+    if (add)
+        st.features.insert(e);
+    else
+        st.features.erase(e);
 }
 
-// A click at pos in the input's view (rectangle pane). A plain click toggles
-// the edge nearest to it (within kEdgeReach): a feature edge stops being
-// one, any other edge becomes one. A shift-click removes the feature edges
-// of the triangle under it (boundary edges stay). Returns a message to
-// show, if any.
-std::string edit_click(app_state& st, slikui::Vec2 pos, slikui::Rect pane, bool shift) {
-    if (!st.input || pane.w <= 0 || pane.h <= 0) return {};
+void push_undo(app_state& st) {
+    st.edit_history.push_back({st.added_features, st.removed_features, st.features, st.selected});
+}
+
+// What a click at pos in the input's view (rectangle pane) would change. A
+// plain click toggles the edge nearest to it (within kEdgeReach): a feature
+// edge stops being one, any other edge becomes one. A shift-click removes
+// the feature edges of the triangle under it (boundary edges stay).
+struct edit_target {
+    std::vector<std::pair<edge_key, bool>> changes;  // edge, becomes a feature
+    std::string message;                             // why nothing changes, if worth saying
+};
+
+edit_target find_edit(app_state& st, slikui::Vec2 pos, slikui::Rect pane, bool shift) {
+    edit_target out;
+    if (!st.input || pane.w <= 0 || pane.h <= 0) return out;
     if (!st.editor.built_for(st.input.get(), st.p.merge_vertices))
         st.editor.build(*st.input, st.box.center, st.p.merge_vertices);
     const mat4 view = st.cam.view(), proj = st.cam.projection(pane.w / pane.h);
@@ -321,36 +412,42 @@ std::string edit_click(app_state& st, slikui::Vec2 pos, slikui::Rect pane, bool 
     };
     const feature_editor::pick hit = st.editor.pick_at(pos.x, pos.y, project);
     constexpr float kEdgeReach = 10.f;  // points
-    if (!hit.hit) return {};
+    if (!hit.hit) return out;
     if (shift) {
-        std::vector<edge_key> remove;
         bool boundary = false;
         for (int k = 0; k < 3; k++) {
             const edge_key e = make_edge_key(hit.corners[k], hit.corners[(k + 1) % 3]);
-            if (!st.input_features.count(e)) continue;
+            if (!st.features.count(e)) continue;
             if (st.editor.is_boundary(e))
                 boundary = true;
             else
-                remove.push_back(e);
+                out.changes.emplace_back(e, false);
         }
-        if (remove.empty()) return boundary ? "Boundary edges are always features" : "";
-        st.edit_history.emplace_back(st.added_features, st.removed_features);
-        for (const edge_key& e : remove) set_feature(st, e, false);
-        st.features_dirty = true;
-        st.ui_dirty = true;
-        return {};
+        if (out.changes.empty() && boundary) out.message = "Boundary edges are always features";
+    } else {
+        if (hit.edge_distance > kEdgeReach) return out;
+        if (st.editor.is_boundary(hit.edge))
+            out.message = "Boundary edges are always features";
+        else
+            out.changes.emplace_back(hit.edge, st.features.count(hit.edge) == 0);
     }
-    if (hit.edge_distance > kEdgeReach) return {};
-    if (st.editor.is_boundary(hit.edge)) return "Boundary edges are always features";
-    st.edit_history.emplace_back(st.added_features, st.removed_features);
-    set_feature(st, hit.edge, st.input_features.count(hit.edge) == 0);
+    return out;
+}
+
+// A click at pos in the input's view: makes the edit find_edit() finds.
+// Returns a message to show, if any.
+std::string edit_click(app_state& st, slikui::Vec2 pos, slikui::Rect pane, bool shift) {
+    const edit_target target = find_edit(st, pos, pane, shift);
+    if (target.changes.empty()) return target.message;
+    push_undo(st);
+    for (const auto& [e, add] : target.changes) set_feature(st, e, add);
     st.features_dirty = true;
     st.ui_dirty = true;
     return {};
 }
 
-// Loads a mesh, replacing the current input. Returns an error message, or
-// an empty string on success.
+// Loads a mesh, replacing the current input and clearing the hand edits.
+// Returns an error message, or an empty string on success.
 std::string load_mesh(app_state& st, const std::string& path) {
     auto m = std::make_shared<mesh_data>();
     try {
@@ -364,20 +461,18 @@ std::string load_mesh(app_state& st, const std::string& path) {
     st.box = compute_bounds(*m);
     st.input_quality = compute_quality(*m);
     st.input_gpu.set_surface(*m, st.box.center);
+    st.input_gpu.set_highlight(*m, {}, st.box.center);
+    st.highlighted.clear();
     st.degeneracies_dirty = true;
     st.focus_index = -1;
     st.output = mesh_data{};
     st.output_gpu.release();
     st.cam.frame(float(st.box.radius));
-    st.features_dirty = true;
     st.added_features.clear();
     st.removed_features.clear();
     st.edit_history.clear();
-    st.input_features.clear();
-    st.dirty = true;
-    st.dirty_since = -1e9;  // remesh straight away
-    st.ui_dirty = true;
-    return {};
+    st.features.clear();
+    return select_now(st);
 }
 
 // Collects a finished job, if any. Returns an error message to show, if any.
@@ -400,29 +495,30 @@ std::string poll_jobs(app_state& st) {
     return {};
 }
 
-// The feature lines drawn are the remesher's own: for the input, the
-// features it finds before remeshing (with the current feature angle and
-// preprocessing); for the output, the feature edges it preserved in the
-// last result.
+// The feature lines drawn: on the input, the features remeshing uses
+// (selected, with the hand edits), all edges of the loaded mesh; on the
+// output, the feature edges the remesher preserved in the last result.
 void refresh_features(app_state& st) {
     if (!st.features_dirty) return;
     st.features_dirty = false;
     if (st.input) {
-        std::vector<int> pairs;
-        edge_list edges;
-        try {
-            trimesh::find_feature_edges(make_options(st), st.input->coords, st.input->tris, pairs);
-        } catch (const std::exception&) {
-            pairs.clear();
-        }
-        st.input_features.clear();
-        for (size_t i = 0; i + 1 < pairs.size(); i += 2) {
-            edges.emplace_back(pairs[i], pairs[i + 1]);
-            st.input_features.insert(make_edge_key(pairs[i], pairs[i + 1]));
-        }
-        st.input_gpu.set_features(*st.input, edges, st.box.center);
+        if (!st.editor.built_for(st.input.get(), st.p.merge_vertices))
+            st.editor.build(*st.input, st.box.center, st.p.merge_vertices);
+        edge_list creases, boundaries;
+        for (const edge_key& e : st.features) (st.editor.is_boundary(e) ? boundaries : creases).push_back(e);
+        st.input_gpu.set_features(*st.input, creases, boundaries, st.box.center);
     }
-    if (!st.output.empty()) st.output_gpu.set_features(st.output, st.output_features, st.box.center);
+    if (!st.output.empty()) {
+        std::map<edge_key, int> uses;
+        for (size_t t = 0; t + 2 < st.output.tris.size(); t += 3)
+            for (int k = 0; k < 3; k++) uses[make_edge_key(st.output.tris[t + k], st.output.tris[t + (k + 1) % 3])]++;
+        edge_list creases, boundaries;
+        for (const auto& [a, b] : st.output_features) {
+            const auto it = uses.find(make_edge_key(a, b));
+            (it != uses.end() && it->second == 1 ? boundaries : creases).emplace_back(a, b);
+        }
+        st.output_gpu.set_features(st.output, creases, boundaries, st.box.center);
+    }
 }
 
 void refresh_degeneracies(app_state& st) {
@@ -592,7 +688,12 @@ public:
             ctx->capture_mouse(this);
             return true;
         case T::MouseMove:
-            if (drag_button_ < 0) return false;
+            if (drag_button_ < 0) {
+                hover_pos = e.pos;
+                hovering = st && st->mode != view_mode::output && input_pane().contains(e.pos);
+                return false;
+            }
+            hovering = false;
             if (std::hypot(e.pos.x - press_pos_.x, e.pos.y - press_pos_.y) > kClickSlop) moved_ = true;
             if (drag_ == drag_mode::pan)
                 st->cam.pan(e.delta.x, e.delta.y, st->mode == view_mode::compare ? scene.w * 0.5f : scene.w,
@@ -611,7 +712,12 @@ public:
                 if (st->mode == view_mode::compare) pane.w *= 0.5f;
                 if (pane.contains(press_pos_)) on_input_click(press_pos_, pane, e.shift());
             }
+            hover_pos = e.pos;
+            hovering = st && st->mode != view_mode::output && input_pane().contains(e.pos);
             return true;
+        case T::MouseLeave:
+            hovering = false;
+            return false;
         case T::Scroll:
             if (!st || !scene.contains(e.pos)) return false;
             st->cam.zoom(e.scroll.y);
@@ -622,6 +728,16 @@ public:
     }
 
     const char* widget_type() const override { return "RemesherViewport"; }
+
+    // the input's view: the left half in compare mode
+    slikui::Rect input_pane() const {
+        slikui::Rect pane = scene;
+        if (st && st->mode == view_mode::compare) pane.w *= 0.5f;
+        return pane;
+    }
+    // where the pointer is over the input's view, when not dragging
+    bool hovering = false;
+    slikui::Vec2 hover_pos;
 
 private:
     enum class drag_mode { rotate, pan, zoom };
@@ -693,6 +809,16 @@ void open_overlay_popover(slikui::Context& ctx, app_state& st, int v, slikui::Wi
             changed();
         });
     }
+    {
+        auto& row = panel->add<slikui::Row>();
+        row.set_gap(8);
+        row.set_cross(slikui::CrossMode::Center);
+        row.add<color_chip>(boundary_color());
+        row.add<slikui::Checkbox>("Boundary edges", o.boundaries).on_change([&o, changed](bool b) {
+            o.boundaries = b;
+            changed();
+        });
+    }
     for (int k = 0; k < kDegeneracyKinds; k++) {
         auto& row = panel->add<slikui::Row>();
         row.set_gap(8);
@@ -743,6 +869,9 @@ struct ui_refs {
     slikui::Row* degeneracy_rows[kDegeneracyKinds] = {};
     slikui::Label* degeneracy_focus = nullptr;
     slikui::Label* valence_counts[2] = {};
+    // feature selection settings
+    slikui::Slider *feature_angle = nullptr, *strip_width = nullptr, *min_feature_length = nullptr;
+    slikui::Checkbox* merge = nullptr;
 };
 
 void update_ui(app_state& st, ui_refs& ui) {
@@ -913,9 +1042,43 @@ int main(int argc, char** argv) {
     auto toast = [&](const std::string& msg) {
         ctx.push_toast(std::make_unique<slikui::Toast>(msg), 4.0);
     };
+    // Asks before discarding the hand edits to the input's features: runs
+    // on_ok if the user agrees, on_cancel otherwise (also on Escape or the
+    // close button).
+    auto confirm_discard = [&](const std::string& title, const std::string& message, const std::string& ok,
+                               std::function<void()> on_ok, std::function<void()> on_cancel) {
+        st.confirm_open = true;
+        auto box = std::make_unique<slikui::MessageBox>(title, message);
+        box->set_modal(true);
+        auto agreed = std::make_shared<bool>(false);
+        box->add_button(ok, [agreed] { *agreed = true; }).set_variant(slikui::Button::Variant::Primary);
+        box->add_button("Cancel", nullptr);
+        box->on_close([&st, agreed, on_ok = std::move(on_ok), on_cancel = std::move(on_cancel)] {
+            st.confirm_open = false;
+            if (*agreed) {
+                if (on_ok) on_ok();
+            } else if (on_cancel) {
+                on_cancel();
+            }
+        });
+        ctx.open_dialog(std::move(box));
+    };
+    auto edits_text = [&] {
+        const int n = edit_count(st);
+        return n == 1 ? std::string("your 1 feature edit") : "your " + with_commas(n) + " feature edits";
+    };
     auto open_mesh = [&](const std::string& path) {
-        const std::string err = load_mesh(st, path);
-        if (!err.empty()) toast(err);
+        auto load = [&st, &toast, path] {
+            const std::string err = load_mesh(st, path);
+            if (!err.empty()) toast(err);
+        };
+        if (edit_count(st) == 0) {
+            load();
+            return;
+        }
+        confirm_discard("Open another mesh?",
+                        "Opening " + fs::path(path).filename().string() + " discards " + edits_text() + ".",
+                        "Discard edits and open", load, nullptr);
     };
 
     auto& root = ctx.set_root<viewport>();
@@ -962,6 +1125,31 @@ int main(int argc, char** argv) {
     ui.file = &file_row.add<slikui::Label>("");
     ui.file->set_color(ctx.theme().text_dim);
 
+    // Feature selection, on the loaded mesh's edges. Changing these
+    // selects the features again; the hand edits are applied again.
+    auto& sec_select = acc.add_section("Feature selection", true);
+    sec_select.set_gap(8);
+    ui.merge = &sec_select.add<slikui::Checkbox>("Merge coincident vertices", st.p.merge_vertices);
+    ui.merge->on_change([&](bool v) { st.p.merge_vertices = v; });
+    ui.merge->set_tooltip("Merge input vertices at exactly the same position,\n"
+                          "joining patches exported separately so their seams\n"
+                          "are not treated as boundaries.");
+    ui.feature_angle = &add_param_slider(sec_select, "Feature angle", 0.f, 180.f, st.p.feature_angle, "%.0f deg",
+                                         [&](float v) { st.p.feature_angle = v; });
+    ui.feature_angle->set_step(1.f);
+    ui.strip_width = &add_param_slider(sec_select, "Thin feature strip width", 0.f, 1.f, st.p.feature_strip_width,
+                                       "%.2f", [&](float v) { st.p.feature_strip_width = v; });
+    ui.strip_width->set_tooltip("Input triangles with a height below this fraction of the\n"
+                                "edge length are thin (needles, slivers, caps). Creases\n"
+                                "beside them are measured across them: folds made by a bad\n"
+                                "triangle are dropped, and a crease split over a sliver\n"
+                                "keeps one line. 0: off.");
+    ui.min_feature_length = &add_param_slider(sec_select, "Min crease length", 0.f, 4.f, st.p.min_feature_length,
+                                              "%.2f", [&](float v) { st.p.min_feature_length = v; });
+    ui.min_feature_length->set_tooltip("Dangling crease lines shorter than this many edge\n"
+                                       "lengths are dropped. Loops and boundaries are never\n"
+                                       "dropped (remove a loop by hand). 0: off.");
+
     // Parameters
     auto& sec_params = acc.add_section("Remeshing", true);
     sec_params.set_gap(8);
@@ -973,31 +1161,6 @@ int main(int argc, char** argv) {
         .set_log_scale(true);
     ui.size_abs = &sec_params.add<slikui::Label>("");
     ui.size_abs->set_color(ctx.theme().text_dim);
-    add_param_slider(sec_params, "Feature angle", 0.f, 180.f, st.p.feature_angle, "%.0f deg", [&](float v) {
-        st.p.feature_angle = v;
-        st.features_dirty = true;
-        mark_dirty(st, now);
-    }).set_step(1.f);
-    add_param_slider(sec_params, "Thin feature strip width", 0.f, 1.f, st.p.feature_strip_width, "%.2f",
-                     [&](float v) {
-                         st.p.feature_strip_width = v;
-                         st.features_dirty = true;
-                         mark_dirty(st, now);
-                     })
-        .set_tooltip("Input triangles with a height below this fraction of the\n"
-                     "edge length are thin (needles, slivers, caps). Creases\n"
-                     "beside them are measured across them: folds made by a bad\n"
-                     "triangle are dropped, and a crease split over a sliver\n"
-                     "keeps one line. 0: off.");
-    add_param_slider(sec_params, "Min crease length", 0.f, 4.f, st.p.min_feature_length, "%.2f",
-                     [&](float v) {
-                         st.p.min_feature_length = v;
-                         st.features_dirty = true;
-                         mark_dirty(st, now);
-                     })
-        .set_tooltip("Dangling crease lines shorter than this many edge\n"
-                     "lengths are dropped. Loops and boundaries are never\n"
-                     "dropped (remove a loop by hand). 0: off.");
     add_param_slider(sec_params, "Iterations", 1.f, 40.f, float(st.p.iterations), "%.0f", [&](float v) {
         st.p.iterations = int(v + 0.5f);
         mark_dirty(st, now);
@@ -1037,6 +1200,13 @@ int main(int argc, char** argv) {
         st.p.coarsen_features = v;
         mark_dirty(st, now);
     });
+    sec_params.add<slikui::Checkbox>("Remesh boundary edges", st.p.remesh_boundaries)
+        .on_change([&](bool v) {
+            st.p.remesh_boundaries = v;
+            mark_dirty(st, now);
+        })
+        .set_tooltip("Split and collapse boundary edges as feature edges\n"
+                     "(following the two options above). Off: boundaries are kept as they are.");
     sec_params.add<slikui::Checkbox>("Align diagonals with curvature", st.p.align_diagonals)
         .on_change([&](bool v) {
             st.p.align_diagonals = v;
@@ -1056,34 +1226,24 @@ int main(int argc, char** argv) {
         .set_tooltip("Flips that align diagonals may not create a triangle\n"
                      "angle below this (unless one was already there).\n"
                      "Lower aligns more, with thinner triangles.");
-    sec_params.add<slikui::Checkbox>("Merge coincident vertices", st.p.merge_vertices)
-        .on_change([&](bool v) {
-            st.p.merge_vertices = v;
-            st.features_dirty = true;
-            mark_dirty(st, now);
-        })
-        .set_tooltip("Before remeshing, merge input vertices at exactly the\n"
-                     "same position, joining patches exported separately so\n"
-                     "their seams are not treated as boundaries.");
     sec_params.add<slikui::Checkbox>("Flip planar input edges", st.p.flip_planar_input)
         .on_change([&](bool v) {
             st.p.flip_planar_input = v;
-            st.features_dirty = true;
             mark_dirty(st, now);
         })
         .set_tooltip("Before remeshing, flip edges between flat input triangles\n"
-                     "where that raises the smallest angle. Removes slivers on\n"
-                     "planar faces without changing the shape.");
-    sec_params.add<slikui::Checkbox>("Remove input caps on creases", st.p.remove_feature_caps)
+                     "where that raises the smallest angle. Feature edges are\n"
+                     "never flipped.");
+    sec_params.add<slikui::Checkbox>("Remove input caps on features", st.p.remove_feature_caps)
         .on_change([&](bool v) {
             st.p.remove_feature_caps = v;
-            st.features_dirty = true;
             mark_dirty(st, now);
         })
         .set_tooltip("Before remeshing, remove input triangles with a smallest\n"
                      "angle under 1 degree and a largest over 150 that touch a\n"
-                     "crease. Each apex is inserted into the opposite edge and\n"
-                     "moved by at most 1% of the edge length.");
+                     "feature edge. Each apex is inserted into the opposite edge\n"
+                     "and moved by at most 1% of the edge length; a feature on\n"
+                     "that edge carries over to both halves.");
     sec_params.add<slikui::Checkbox>("Flip edges for angles", st.p.flip_for_angles)
         .on_change([&](bool v) {
             st.p.flip_for_angles = v;
@@ -1276,8 +1436,11 @@ int main(int argc, char** argv) {
     }
     auto undo_edit = [&] {
         if (st.edit_history.empty()) return;
-        st.added_features = st.edit_history.back().first;
-        st.removed_features = st.edit_history.back().second;
+        app_state::edit_state& last = st.edit_history.back();
+        st.added_features = std::move(last.added);
+        st.removed_features = std::move(last.removed);
+        st.features = std::move(last.features);
+        st.selected = std::move(last.selected);  // selected again below if the settings changed since
         st.edit_history.pop_back();
         st.features_dirty = true;
         mark_dirty(st, now);
@@ -1319,6 +1482,14 @@ int main(int argc, char** argv) {
         last = t;
         now += dt;
 
+        // Select the features again when the selection settings changed,
+        // once no slider is being dragged. The hand edits are applied again.
+        const bool mouse_down = glfwGetMouseButton(win.handle(), GLFW_MOUSE_BUTTON_LEFT) == GLFW_PRESS;
+        if (st.selected && !mouse_down && !(current_selection_settings(st) == st.selected->with)) {
+            const std::string serr = select_now(st);
+            if (!serr.empty()) toast(serr);
+        }
+
         // remesh shortly after the last parameter change, so dragging a
         // slider doesn't restart the work on every step
         if (st.auto_remesh && st.dirty && now - st.dirty_since > 0.3) start_remesh(st);
@@ -1353,6 +1524,7 @@ int main(int argc, char** argv) {
             s->wireframe = st.wireframe;
             s->smooth = st.smooth_shading;
             s->features = o.features;
+            s->boundaries = o.boundaries;
             s->feature_width = 3.f * scale;
             s->feature_outline = 1.f * scale;
             for (int k = 0; k < kDegeneracyKinds; k++) s->degeneracies[k] = o.degeneracy[k];
@@ -1361,6 +1533,29 @@ int main(int argc, char** argv) {
             s->valence_high = o.valence[1];
             s->valence_marker_size = 7.f * scale;
             s->back_faces_only = o.back_faces_only;
+        }
+        // on the input, what a click where the pointer is would change:
+        // green for edges that would become features, red for those that
+        // would stop being features
+        {
+            edge_list hl;
+            bool adds = false;
+            if (root.hovering && st.input && !st.confirm_open) {
+                const bool shift = glfwGetKey(win.handle(), GLFW_KEY_LEFT_SHIFT) == GLFW_PRESS ||
+                                   glfwGetKey(win.handle(), GLFW_KEY_RIGHT_SHIFT) == GLFW_PRESS;
+                for (const auto& [e, add] : find_edit(st, root.hover_pos, root.input_pane(), shift).changes) {
+                    hl.push_back(e);
+                    adds = add;
+                }
+            }
+            if (hl != st.highlighted && st.input) {
+                st.input_gpu.set_highlight(*st.input, hl, st.box.center);
+                st.highlighted = std::move(hl);
+            }
+            st.highlight_adds = adds;
+            styles[0].highlight = !st.highlighted.empty();
+            const float add_rgb[3] = {0.30f, 1.00f, 0.35f}, remove_rgb[3] = {1.00f, 0.22f, 0.30f};
+            std::copy_n(adds ? add_rgb : remove_rgb, 3, styles[0].highlight_color);
         }
         const draw_style &in_style = styles[0], &out_style = styles[1];
         switch (st.mode) {

@@ -25,10 +25,17 @@ namespace trimesh {
 // edge that is non-manifold (more than two triangles, or a direction used
 // twice), are left alone. Vertices are not added or removed, so vertex indices stay valid.
 //
+// features (pairs of vertex indices), if given, is the crease network
+// instead of the dihedral test (boundary edges count either way). It is
+// updated as edges are split: a feature edge (a,b) that the apex p of a cap
+// is inserted into becomes (a,p) and (p,b), both edges the mesh already
+// has. splits, if given, receives (a, b, p) for every insertion.
+//
 // Returns the number of caps removed. Throws std::invalid_argument if a
 // triangle index is out of range.
 int remove_feature_caps(std::vector<double>& coords, std::vector<int>& tris, double feature_angle,
-                        double tolerance, const std::vector<int>* fixed_edges = nullptr);
+                        double tolerance, const std::vector<int>* fixed_edges = nullptr,
+                        std::vector<int>* features = nullptr, std::vector<int>* splits = nullptr);
 
 }  // namespace trimesh
 

@@ -84,8 +84,14 @@ struct quadric {
 class cap_remover {
 public:
     cap_remover(std::vector<double>& coords, std::vector<int>& tris, double feature_angle, double tolerance,
-                const std::vector<int>* fixed)
-        : m_coords(coords), m_tris(tris), m_crease(std::cos(feature_angle * kPi / 180.0)), m_tol(tolerance) {
+                const std::vector<int>* fixed, std::vector<int>* features, std::vector<int>* splits)
+        : m_coords(coords), m_tris(tris), m_crease(std::cos(feature_angle * kPi / 180.0)), m_tol(tolerance),
+          m_features_out(features), m_splits(splits) {
+        if (features) {
+            m_given = true;
+            for (size_t i = 0; i + 1 < features->size(); i += 2)
+                m_features.insert({std::min((*features)[i], (*features)[i + 1]), std::max((*features)[i], (*features)[i + 1])});
+        }
         const int nverts = int(coords.size() / 3);
         for (int id : tris)
             if (id < 0 || id >= nverts)
@@ -132,6 +138,10 @@ public:
         for (int t = 0; t < num_tris(); t++)
             if (alive(t)) out.insert(out.end(), {vtx(t, 0), vtx(t, 1), vtx(t, 2)});
         m_tris.swap(out);
+        if (m_features_out) {
+            m_features_out->clear();
+            for (const auto& [a, b] : m_features) m_features_out->insert(m_features_out->end(), {a, b});
+        }
         return removed;
     }
 
@@ -165,10 +175,12 @@ private:
     // a triangle whose normal means nothing: smallest angle below 1 degree
     bool unreliable(int t) const { return smallest_angle(t) < kCapSmallest; }
 
-    // boundary, or a dihedral angle above the feature angle
+    // boundary, or one of the given features, or (none given) a dihedral
+    // angle above the feature angle
     bool is_crease(int a, int b) const {
         const int t0 = tri(a, b), t1 = tri(b, a);
         if (t0 < 0 || t1 < 0) return true;
+        if (m_given) return m_features.count({std::min(a, b), std::max(a, b)}) != 0;
         vec3d n0 = normal(t0), n1 = normal(t1);
         if (n0.normalize() <= 0.0 || n1.normalize() <= 0.0) return true;
         return n0.dot(n1) < m_crease;
@@ -318,6 +330,12 @@ private:
                 m_vt[size_t(vtx(f, j))].push_back(f);
             }
         };
+        // a feature on the edge split carries over to its two halves
+        if (m_given && m_features.erase({std::min(a, b), std::max(a, b)})) {
+            m_features.insert({std::min(a, p), std::max(a, p)});
+            m_features.insert({std::min(p, b), std::max(p, b)});
+        }
+        if (m_splits) m_splits->insert(m_splits->end(), {a, b, p});
         unlink(t);
         if (x_tri >= 0) {
             unlink(x_tri);
@@ -336,16 +354,20 @@ private:
     std::unordered_map<std::uint64_t, int> m_half;  // directed edge -> triangle
     std::vector<std::vector<int>> m_vt;             // vertex -> triangles
     std::set<std::pair<int, int>> m_fixed;
+    bool m_given = false;
+    std::set<std::pair<int, int>> m_features;  // given crease network (min, max)
+    std::vector<int>* m_features_out;
+    std::vector<int>* m_splits;
 };
 
 }  // namespace
 
 int remove_feature_caps(std::vector<double>& coords, std::vector<int>& tris, double feature_angle, double tolerance,
-                        const std::vector<int>* fixed_edges) {
+                        const std::vector<int>* fixed_edges, std::vector<int>* features, std::vector<int>* splits) {
     if (coords.size() % 3 != 0 || tris.size() % 3 != 0)
         throw std::invalid_argument("remove_feature_caps: coords and tris must have a multiple of 3 entries");
     if (!(tolerance > 0.0)) return 0;
-    return cap_remover(coords, tris, feature_angle, tolerance, fixed_edges).run();
+    return cap_remover(coords, tris, feature_angle, tolerance, fixed_edges, features, splits).run();
 }
 
 }  // namespace trimesh

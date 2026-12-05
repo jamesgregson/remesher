@@ -53,6 +53,8 @@ int main(int argc, const char** argv) {
     bool no_input_flip = false, no_angle_flip = false, no_valence_collapse = false, no_balance = false, no_valence4 = false, untracked = false, no_valence3 = false;
     clopts.add_optional_parameter("-noflip",     ARGUMENT_FLAG, &no_input_flip, 0, "don't flip edges between coplanar input triangles before remeshing");
     bool no_caps = false;
+    bool remesh_boundaries = false;
+    clopts.add_optional_parameter("-boundaries", ARGUMENT_FLAG, &remesh_boundaries, 0, "split and collapse boundary edges as feature edges");
     clopts.add_optional_parameter("-nocaps",     ARGUMENT_FLAG, &no_caps, 0, "don't remove input caps (smallest angle < 1 deg, largest > 150) on the crease network before remeshing");
     clopts.add_optional_parameter("-noangleflip", ARGUMENT_FLAG, &no_angle_flip, 0, "don't flip non-feature edges to improve angles after each iteration");
     clopts.add_optional_parameter("-novalence", ARGUMENT_FLAG, &no_valence_collapse, 0, "don't collapse edges between two valence-5 vertices");
@@ -66,6 +68,7 @@ int main(int argc, const char** argv) {
     opts.align_diagonals = !no_align;
     opts.flip_planar_input = !no_input_flip;
     opts.remove_feature_caps = !no_caps;
+    opts.remesh_boundaries = remesh_boundaries;
     opts.flip_for_angles = !no_angle_flip;
     opts.collapse_valence5_pairs = !no_valence_collapse;
     opts.balance_valence = !no_balance;

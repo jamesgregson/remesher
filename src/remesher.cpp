@@ -3,6 +3,8 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <string>
+#include <tuple>
 #include <cstdint>
 #include <limits>
 #include <map>
@@ -592,6 +594,15 @@ struct feature_edits {
     std::vector<int> added, removed;
 };
 
+// The input as remeshing starts from it: preprocessed, with its features
+// (see feature_selection) in its own vertex numbering.
+struct prepared_input {
+    std::vector<double> coords;
+    std::vector<int> tris;
+    std::vector<int> features, added, crease_edges;
+    std::vector<double> crease_sides;
+};
+
 class remesher {
 public:
     // features_only: set up just enough to find the input's features (no
@@ -607,6 +618,61 @@ public:
         build_mesh(coords, tris);
         label_features(edits);
         build_feature_lines();
+    }
+
+    // Starts from a prepared input, with its features exactly as given.
+    explicit remesher(const remesher_options& opts, const prepared_input& in)
+        : m_opts(opts),
+          m_features_only(false),
+          m_feature_threshold(std::cos(opts.feature_angle * pi / 180.0)),
+          m_coplanar_threshold(std::cos(std::min(kCoplanarAngle, opts.feature_angle * pi / 180.0))),
+          m_closest_point_search_radius(2.0 * opts.target_edge_length) {
+        build_mesh(in.coords, in.tris);
+        const int n = int(in.coords.size() / 3);
+        auto valid = [n](int a, int b) { return a >= 0 && b >= 0 && a < n && b < n && a != b; };
+        // boundary edges are always features
+        for (auto& kv : m_mesh.triangles())
+            for (int i = 0; i < 3; i++) {
+                vertex* a = kv.second->vtx(i);
+                vertex* b = kv.second->vtx((i + 1) % 3);
+                if (!m_mesh.tri_for_edge(b, a))
+                    m_mesh.mark_as_feature(a, b);
+            }
+        for (size_t i = 0; i + 1 < in.features.size(); i += 2) {
+            if (!valid(in.features[i], in.features[i + 1]))
+                throw std::invalid_argument("remesh: a prepared feature edge references a vertex index out of range");
+            vertex* a = m_mesh.find_vertex(in.features[i]);
+            vertex* b = m_mesh.find_vertex(in.features[i + 1]);
+            if (a && b && (m_mesh.tri_for_edge(a, b) || m_mesh.tri_for_edge(b, a)))
+                m_mesh.mark_as_feature(a, b);
+        }
+        for (size_t i = 0; i + 1 < in.added.size(); i += 2)
+            if (valid(in.added[i], in.added[i + 1]))
+                m_forced.insert({std::min(in.added[i], in.added[i + 1]), std::max(in.added[i], in.added[i + 1])});
+        for (size_t i = 0; i + 1 < in.crease_edges.size() && 3 * (i + 2) <= in.crease_sides.size(); i += 2) {
+            const double* s = &in.crease_sides[3 * i];
+            m_crease_normals[{in.crease_edges[i], in.crease_edges[i + 1]}] = {vec3d(s[0], s[1], s[2]),
+                                                                              vec3d(s[3], s[4], s[5])};
+        }
+        build_feature_lines();
+    }
+
+    // The features as found.
+    template <class Out>
+    void export_selection(Out& out) const {
+        out.features.clear();
+        for (const auto& [a, b] : feature_edges())
+            out.features.insert(out.features.end(), {a, b});
+        out.added.clear();
+        for (const auto& [a, b] : m_forced)
+            out.added.insert(out.added.end(), {a, b});
+        out.crease_edges.clear();
+        out.crease_sides.clear();
+        for (const auto& [e, sides] : m_crease_normals) {
+            out.crease_edges.insert(out.crease_edges.end(), {e.first, e.second});
+            for (const vec3d* v : {&sides.first, &sides.second})
+                out.crease_sides.insert(out.crease_sides.end(), {(*v)[0], (*v)[1], (*v)[2]});
+        }
     }
 
     void run() {
@@ -655,7 +721,8 @@ public:
                 const triangle* tri = kv.second;
                 for (int j = 0; j < 3; j++) {
                     const int id0 = tri->vtx(j)->id(), id1 = tri->vtx((j + 1) % 3)->id();
-                    if (id0 < id1)
+                    // each interior edge once; boundary edges have no twin
+                    if (id0 < id1 || !m_mesh.tri_for_edge(tri->vtx((j + 1) % 3), tri->vtx(j)))
                         edge_list.push_back(edge(id0, id1));
                 }
             }
@@ -667,10 +734,18 @@ public:
                     continue;
                 triangle* t0 = m_mesh.tri_for_edge(a, b);
                 triangle* t1 = m_mesh.tri_for_edge(b, a);
-                if (!t0 || !t1)
+                if (!t0 && !t1)
                     continue;
-                if (try_flip(a, b, t0, t1))
+                if (!t0 || !t1) {
+                    if (!m_opts.remesh_boundaries)
+                        continue;
+                    if (!t0) {  // so that t0 = (a,b,c)
+                        std::swap(a, b);
+                        std::swap(t0, t1);
+                    }
+                } else if (try_flip(a, b, t0, t1)) {
                     continue;
+                }
                 const double limit = kSplitRatio * target_size((a->pos() + b->pos()) / 2.0);
                 if ((a->pos() - b->pos()).length_squared() > limit * limit && try_split(a, b, t0, t1))
                     splits++;
@@ -1641,7 +1716,8 @@ private:
             for (int j = 0; j < 3; j++) {
                 const int id0 = tri->vtx(j)->id();
                 const int id1 = tri->vtx((j + 1) % 3)->id();
-                if (id0 < id1)
+                // each interior edge once; boundary edges have no twin
+                if (id0 < id1 || !m_mesh.tri_for_edge(tri->vtx((j + 1) % 3), tri->vtx(j)))
                     edge_list.push_back(edge(id0, id1));
             }
         }
@@ -1655,11 +1731,20 @@ private:
                 continue;
             triangle* t0 = m_mesh.tri_for_edge(a, b);
             triangle* t1 = m_mesh.tri_for_edge(b, a);
-            if (!t0 || !t1)
+            if (!t0 && !t1)
                 continue;
-
-            if (try_flip(a, b, t0, t1))
+            if (!t0 || !t1) {
+                // a boundary edge: split and collapsed as a feature edge
+                // when asked, never flipped
+                if (!m_opts.remesh_boundaries)
+                    continue;
+                if (!t0) {  // so that t0 = (a,b,c)
+                    std::swap(a, b);
+                    std::swap(t0, t1);
+                }
+            } else if (try_flip(a, b, t0, t1)) {
                 continue;
+            }
 
             const double len_sq = (a->pos() - b->pos()).length_squared();
             const double ts = target_size((a->pos() + b->pos()) / 2.0);
@@ -1719,6 +1804,8 @@ private:
     // or for feature edges onto the input's feature lines. Returns true if
     // the edge was eligible for splitting.
     bool try_split(vertex* a, vertex* b, triangle* t0, triangle* t1) {
+        if (!t1)
+            return try_split_boundary(a, b, t0);
         const bool is_feature_edge = m_mesh.edge_is_feature(a, b);
         if (is_feature_edge && !m_opts.refine_features)
             return false;
@@ -1779,6 +1866,51 @@ private:
                 m_home[m->id()] = tri;
             else
                 set_home(m, home(a), a->pos());
+        } else {
+            m_mesh.remove_vertex(m);
+        }
+        return true;
+    }
+
+    // Splits boundary edge (a,b) of triangle t0 = (a,b,c) at a point on the
+    // input's boundary near its midpoint. Returns true if the edge was
+    // eligible for splitting.
+    bool try_split_boundary(vertex* a, vertex* b, triangle* t0) {
+        if (!m_opts.refine_features)
+            return false;
+        vertex* c = t0->other(a, b);
+        const vec3d mid = (a->pos() + b->pos()) * 0.5;
+        vec3d pos = mid;
+        vec3d on_line;
+        const double len = (b->pos() - a->pos()).length();
+        if (m_feature_lines.closest(mid, std::min(0.5 * len, 4.0 * m_opts.target_edge_length), t0->normal(),
+                                    vec3d(0.0, 0.0, 0.0), on_line) &&
+            !near_existing_vertex(on_line, a, b, 1e-3 * len))
+            pos = on_line;
+        auto min_angle = [&](const vec3d& p) {
+            return std::min(min_triangle_angle(a->pos(), p, c->pos()), min_triangle_angle(p, b->pos(), c->pos()));
+        };
+        auto keeps = [&](const vec3d& p) {
+            return keeps_orientation(t0->normal(), triangle_normal(a->pos(), p, c->pos())) &&
+                   keeps_orientation(t0->normal(), triangle_normal(p, b->pos(), c->pos()));
+        };
+        if (min_angle(pos) < kMinCollapseAngle && min_angle(mid) > min_angle(pos))
+            pos = mid;
+        if (!keeps(pos)) {
+            if (!keeps(mid))
+                return false;
+            pos = mid;
+        }
+        vertex* m = m_mesh.add_vertex(pos);
+        if (update_mesh_guarded({t0}, {a, m, c, m, b, c})) {
+            m_mesh.mark_as_feature(a, m);
+            m_mesh.mark_as_feature(m, b);
+            const int loop = loop_of(a);
+            if (loop >= 0 && loop == loop_of(b)) {
+                m_loop_of[m->id()] = loop;
+                m_loop_size[size_t(loop)]++;
+            }
+            set_home(m, home(a), a->pos());
         } else {
             m_mesh.remove_vertex(m);
         }
@@ -2404,6 +2536,26 @@ private:
         // moving b along a non-feature edge would distort b's features
         if (!is_feature_edge && b->is_feature())
             return;
+        // a boundary edge (only reached with remesh_boundaries): its ends
+        // may share no neighbour but the third corner of its triangle, or
+        // the collapse would pinch the mesh into a non-manifold vertex
+        {
+            const triangle* ab = m_mesh.tri_for_edge(a, b);
+            const triangle* ba = m_mesh.tri_for_edge(b, a);
+            if (!ab || !ba) {
+                const vertex* apex = (ab ? ab : ba)->other(a, b);
+                std::unordered_set<const vertex*> around_a;
+                for (const triangle* t : a->triangles())
+                    for (int i = 0; i < 3; i++)
+                        around_a.insert(t->vtx(i));
+                for (const triangle* t : b->triangles())
+                    for (int i = 0; i < 3; i++) {
+                        const vertex* x = t->vtx(i);
+                        if (x != a && x != b && x != apex && around_a.count(x))
+                            return;
+                    }
+            }
+        }
 
         // worst angle around b now; the collapse must not make it worse if
         // that would leave a degenerate triangle
@@ -2550,68 +2702,129 @@ void check_options(const remesher_options& options) {
         throw std::invalid_argument("remesh: min_loop_vertices must be non-negative");
 }
 
-// The input as the remesher starts from it: merged and flipped as the
-// options say, with the user's feature edits (remesher_options::
-// added_features, removed_features) carried over to its vertex numbering.
-// old_to_new receives each input vertex's index in it (-1 if dropped).
-// Works on copies, which cost little next to remeshing.
-void preprocess(const remesher_options& options, const std::vector<double>& coords, const std::vector<int>& tris,
-                std::vector<double>& in_coords, std::vector<int>& in_tris, feature_edits& edits,
-                std::vector<int>& old_to_new) {
+// The input with its vertices merged if the options say so; old_to_new
+// receives each input vertex's index in it (-1 if dropped).
+void merge_stage(const remesher_options& options, const std::vector<double>& coords, const std::vector<int>& tris,
+                 std::vector<double>& out_coords, std::vector<int>& out_tris, std::vector<int>& old_to_new) {
     if (coords.size() % 3 != 0 || tris.size() % 3 != 0)
         throw std::invalid_argument("remesh: coords and tris must have a multiple of 3 entries");
     const int nverts = int(coords.size() / 3);
-    for (const std::vector<int>* list : {&options.added_features, &options.removed_features}) {
-        if (list->size() % 2 != 0)
-            throw std::invalid_argument("remesh: added_features and removed_features must hold pairs of indices");
-        for (int id : *list)
-            if (id < 0 || id >= nverts)
-                throw std::invalid_argument("remesh: a feature edit references a vertex index out of range");
-    }
-    in_coords = coords;
-    in_tris = tris;
+    out_coords = coords;
+    out_tris = tris;
     if (options.merge_vertices) {
-        merge_coincident_vertices(in_coords, in_tris, &old_to_new);
+        merge_coincident_vertices(out_coords, out_tris, &old_to_new);
     } else {
         old_to_new.resize(size_t(nverts));
         for (int v = 0; v < nverts; v++)
             old_to_new[size_t(v)] = v;
     }
-    auto carry = [&](const std::vector<int>& from, std::vector<int>& to) {
-        to.clear();
-        for (size_t i = 0; i + 1 < from.size(); i += 2) {
-            const int a = old_to_new[size_t(from[i])], b = old_to_new[size_t(from[i + 1])];
-            if (a >= 0 && b >= 0 && a != b)
-                to.insert(to.end(), {a, b});
-        }
-    };
-    carry(options.added_features, edits.added);
-    carry(options.removed_features, edits.removed);
-    // an edge the user made a feature must survive to be one
-    if (options.flip_planar_input)
-        flip_planar_edges(in_coords, in_tris, &edits.added);
-    if (options.remove_feature_caps)
-        remove_feature_caps(in_coords, in_tris, options.feature_angle, kCapTolerance * options.target_edge_length,
-                            &edits.added);
+}
+
+// Pairs of input vertex indices carried to the merged numbering; pairs that
+// collapse or reference a dropped vertex are left out. Throws if an index is
+// out of range.
+std::vector<int> carry_pairs(const std::vector<int>& pairs, const std::vector<int>& old_to_new, const char* what) {
+    if (pairs.size() % 2 != 0)
+        throw std::invalid_argument(std::string("remesh: ") + what + " must hold pairs of indices");
+    std::vector<int> out;
+    for (size_t i = 0; i + 1 < pairs.size(); i += 2) {
+        for (int id : {pairs[i], pairs[i + 1]})
+            if (id < 0 || size_t(id) >= old_to_new.size())
+                throw std::invalid_argument(std::string("remesh: ") + what + " references a vertex index out of range");
+        const int a = old_to_new[size_t(pairs[i])], b = old_to_new[size_t(pairs[i + 1])];
+        if (a >= 0 && b >= 0 && a != b)
+            out.insert(out.end(), {a, b});
+    }
+    return out;
 }
 
 }  // namespace
 
-void remesh(const remesher_options& options,
-            const std::vector<double>& coords, const std::vector<int>& tris,
-            std::vector<double>& out_coords, std::vector<int>& out_tris, std::vector<int>& out_features) {
+void select_features(const remesher_options& options,
+                     const std::vector<double>& coords, const std::vector<int>& tris,
+                     feature_selection& out) {
     check_options(options);
     std::vector<double> in_coords;
     std::vector<int> in_tris, old_to_new;
+    merge_stage(options, coords, tris, in_coords, in_tris, old_to_new);
     feature_edits edits;
-    preprocess(options, coords, tris, in_coords, in_tris, edits, old_to_new);
-    remesher rm(options, in_coords, in_tris, edits);
-    rm.run();
+    edits.added = carry_pairs(options.added_features, old_to_new, "added_features");
+    edits.removed = carry_pairs(options.removed_features, old_to_new, "removed_features");
+    const remesher rm(options, in_coords, in_tris, edits, true);
+    rm.export_selection(out);
+    // back to input vertex indices: the first input vertex of each
+    std::vector<int> new_to_old(in_coords.size() / 3, -1);
+    for (size_t v = old_to_new.size(); v-- > 0;)
+        if (old_to_new[v] >= 0)
+            new_to_old[size_t(old_to_new[v])] = int(v);
+    for (std::vector<int>* list : {&out.features, &out.added, &out.crease_edges})
+        for (int& id : *list)
+            id = new_to_old[size_t(id)];
+}
 
+void remesh(const remesher_options& options,
+            const std::vector<double>& coords, const std::vector<int>& tris, const feature_selection& selection,
+            std::vector<double>& out_coords, std::vector<int>& out_tris, std::vector<int>& out_features) {
+    check_options(options);
+    prepared_input in;
+    std::vector<int> old_to_new;
+    merge_stage(options, coords, tris, in.coords, in.tris, old_to_new);
+    in.features = carry_pairs(selection.features, old_to_new, "a selected feature");
+    in.added = carry_pairs(selection.added, old_to_new, "a selected feature");
+    if (selection.crease_sides.size() != 3 * selection.crease_edges.size())
+        throw std::invalid_argument("remesh: crease_sides must hold 6 values per pair in crease_edges");
+    // crease sides keyed in the merged numbering
+    std::map<std::pair<int, int>, std::array<double, 6>> sides;
+    for (size_t i = 0; i + 1 < selection.crease_edges.size(); i += 2) {
+        const std::vector<int> e = carry_pairs({selection.crease_edges[i], selection.crease_edges[i + 1]}, old_to_new,
+                                               "a selected crease");
+        if (e.empty())
+            continue;
+        std::array<double, 6> v;
+        std::copy_n(selection.crease_sides.begin() + long(3 * i), 6, v.begin());
+        sides[{e[0], e[1]}] = v;
+    }
+    // the features stay as they are: planar flips leave them alone, and cap
+    // removal carries a feature it splits to both halves
+    if (options.flip_planar_input)
+        flip_planar_edges(in.coords, in.tris, &in.features);
+    if (options.remove_feature_caps) {
+        std::vector<int> splits;
+        remove_feature_caps(in.coords, in.tris, options.feature_angle, kCapTolerance * options.target_edge_length,
+                            &in.added, &in.features, &splits);
+        for (size_t i = 0; i + 2 < splits.size(); i += 3) {
+            const int a = splits[i], b = splits[i + 1], p = splits[i + 2];
+            for (const auto& [x, y, flip] : {std::tuple<int, int, bool>{a, b, false}, {b, a, true}}) {
+                auto it = sides.find({x, y});
+                if (it == sides.end())
+                    continue;
+                std::array<double, 6> v = it->second;
+                if (flip)  // stored for (b,a): its first side is (a,b)'s second
+                    v = {v[3], v[4], v[5], v[0], v[1], v[2]};
+                sides.erase(it);
+                sides[{a, p}] = v;
+                sides[{p, b}] = v;
+            }
+        }
+    }
+    for (const auto& [e, v] : sides) {
+        in.crease_edges.insert(in.crease_edges.end(), {e.first, e.second});
+        in.crease_sides.insert(in.crease_sides.end(), v.begin(), v.end());
+    }
+    remesher rm(options, in);
+    rm.run();
     out_coords.clear();
     out_tris.clear();
     out_features.clear();
     rm.get_mesh(out_coords, out_tris, &out_features);
+}
+
+void remesh(const remesher_options& options,
+            const std::vector<double>& coords, const std::vector<int>& tris,
+            std::vector<double>& out_coords, std::vector<int>& out_tris, std::vector<int>& out_features) {
+    feature_selection selection;
+    select_features(options, coords, tris, selection);
+    remesh(options, coords, tris, selection, out_coords, out_tris, out_features);
 }
 
 void remesh(const remesher_options& options,
@@ -2624,20 +2837,9 @@ void remesh(const remesher_options& options,
 void find_feature_edges(const remesher_options& options,
                         const std::vector<double>& coords, const std::vector<int>& tris,
                         std::vector<int>& out_features) {
-    check_options(options);
-    std::vector<double> in_coords;
-    std::vector<int> in_tris, old_to_new;
-    feature_edits edits;
-    preprocess(options, coords, tris, in_coords, in_tris, edits, old_to_new);
-    // each preprocessed vertex as the first input vertex that became it
-    std::vector<int> new_to_old(in_coords.size() / 3, -1);
-    for (size_t v = old_to_new.size(); v-- > 0;)
-        if (old_to_new[v] >= 0)
-            new_to_old[size_t(old_to_new[v])] = int(v);
-    const remesher rm(options, in_coords, in_tris, edits, true);
-    out_features.clear();
-    for (const auto& [a, b] : rm.feature_edges())
-        out_features.insert(out_features.end(), {new_to_old[size_t(a)], new_to_old[size_t(b)]});
+    feature_selection selection;
+    select_features(options, coords, tris, selection);
+    out_features = std::move(selection.features);
 }
 
 }  // namespace trimesh

@@ -419,6 +419,88 @@ void test_remove_valence4() {
     CHECK(count_degenerate(out) == 0);
 }
 
+// select_features() followed by remesh() with the selection gives what
+// remesh() gives, and edits to the selected features are used as given:
+// on the cube, whose 12 edges are selected, removing them all leaves no
+// feature edges in the output.
+void test_feature_selection() {
+    const tri_mesh cube = make_cube();
+    remesher_options opts;
+    opts.target_edge_length = 0.1;
+    opts.iterations = 5;
+    tri_mesh direct;
+    std::vector<int> direct_features;
+    remesh(opts, cube.coords, cube.tris, direct.coords, direct.tris, direct_features);
+
+    feature_selection selection;
+    select_features(opts, cube.coords, cube.tris, selection);
+    CHECK(selection.features.size() == 2 * 12);
+    tri_mesh staged;
+    std::vector<int> staged_features;
+    remesh(opts, cube.coords, cube.tris, selection, staged.coords, staged.tris, staged_features);
+    CHECK(staged.coords == direct.coords);
+    CHECK(staged.tris == direct.tris);
+    CHECK(staged_features == direct_features);
+
+    selection.features.clear();
+    tri_mesh smooth;
+    std::vector<int> smooth_features;
+    remesh(opts, cube.coords, cube.tris, selection, smooth.coords, smooth.tris, smooth_features);
+    CHECK(smooth_features.empty());
+    CHECK(is_closed_manifold(smooth));
+}
+
+// camelhead has one open boundary of 56 edges about 0.02 long. At a target
+// of 0.05 the boundary is kept as it is by default; with remesh_boundaries
+// its edges are collapsed towards the target, and each boundary vertex
+// still has exactly two boundary edges (no pinched vertices).
+void test_remesh_boundaries() {
+    tri_mesh in;
+    load_obj(std::string(MESH_DIR) + "/camelhead.obj", in.coords, in.tris);
+    const auto boundary_stats = [](const tri_mesh& m, double& mean) {
+        std::map<std::pair<int, int>, int> uses;
+        for (size_t i = 0; i < m.tris.size(); i++) {
+            const int a = m.tris[i], b = m.tris[i % 3 == 2 ? i - 2 : i + 1];
+            uses[{std::min(a, b), std::max(a, b)}]++;
+        }
+        std::map<int, int> degree;
+        int edges = 0;
+        double total = 0.0;
+        for (const auto& [e, n] : uses) {
+            if (n > 2)
+                return -1;
+            if (n != 1)
+                continue;
+            edges++;
+            degree[e.first]++;
+            degree[e.second]++;
+            double d2 = 0.0;
+            for (int k = 0; k < 3; k++) {
+                const double d = m.coords[3 * size_t(e.first) + size_t(k)] - m.coords[3 * size_t(e.second) + size_t(k)];
+                d2 += d * d;
+            }
+            total += std::sqrt(d2);
+        }
+        for (const auto& [v, d] : degree)
+            if (d != 2)
+                return -1;
+        mean = edges ? total / edges : 0.0;
+        return edges;
+    };
+    remesher_options opts;
+    opts.target_edge_length = 0.05;
+    double mean_off = 0.0, mean_on = 0.0;
+    const int off = boundary_stats(run_remesh(in, opts), mean_off);
+    opts.remesh_boundaries = true;
+    const tri_mesh out = run_remesh(in, opts);
+    const int on = boundary_stats(out, mean_on);
+    std::cerr << "boundary edges: " << off << " (mean " << mean_off << ") -> " << on << " (mean " << mean_on << ")\n";
+    CHECK(off == 56);
+    CHECK(on > 0 && on < off);
+    CHECK(mean_on > 0.8 * 0.05 * 0.8);
+    CHECK(count_degenerate(out) == 0);
+}
+
 // A capped cylinder (radius 1, height 2, 32 segments): its two rims are
 // feature loops. At a target edge length of 2 they would shrink to about
 // three vertices; min_loop_vertices keeps at least that many on each.
@@ -680,10 +762,11 @@ void test_thin_features() {
     CHECK(count_features(opts, sliver) == boundary);
     opts.removed_features.clear();
     // the sliver is also a cap (smallest angle under 1 degree, largest over
-    // 150): removing it before detection leaves no crease either
+    // 150), but features are selected on the input as given: cap removal
+    // is part of remeshing and changes nothing here
     opts.feature_strip_width = 0.0;
     opts.remove_feature_caps = true;
-    CHECK(count_features(opts, sliver) == boundary);
+    CHECK(count_features(opts, sliver) == boundary + 2);
     opts.remove_feature_caps = false;
 
     // A bump: one vertex of a fine grid lifted, creasing the triangles
@@ -773,6 +856,8 @@ int main() {
         {"valence5_collapse", test_valence5_collapse},
         {"balance_valence", test_balance_valence},
         {"remove_valence4", test_remove_valence4},
+        {"remesh_boundaries", test_remesh_boundaries},
+        {"feature_selection", test_feature_selection},
         {"min_loop_vertices", test_min_loop_vertices},
         {"merge_vertices", test_merge_vertices},
         {"align_diagonals", test_align_diagonals},

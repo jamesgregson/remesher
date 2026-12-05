@@ -57,6 +57,11 @@ struct remesher_options {
     bool refine_features = true;
     bool coarsen_features = true;
 
+    // Whether boundary edges are split and collapsed too, as feature edges
+    // (following refine_features and coarsen_features; their vertices stay
+    // on the input's boundary). Off: boundary edges are kept as they are.
+    bool remesh_boundaries = false;
+
     // Curvature-adaptive edge length: where the input curves sharply, edges
     // are shortened so the surface normal turns by at most about this many
     // degrees along one edge, down to target_edge_length / max_refinement.
@@ -168,6 +173,45 @@ void remesh(const remesher_options& options,
 // creases or boundaries, not a recomputation from the output's angles.
 void remesh(const remesher_options& options,
             const std::vector<double>& coords, const std::vector<int>& tris,
+            std::vector<double>& out_coords, std::vector<int>& out_tris, std::vector<int>& out_features);
+
+// Remeshing in two steps, so that the features can be edited between them
+// and the mesh remeshed several times without selecting them again.
+//
+// select_features() selects the feature edges on the input as given (its
+// vertices merged first if the options say so, which changes no edge): the
+// boundary edges and the creases kept by the options' criteria, with the
+// options' feature edits applied. Every feature is an edge of the input.
+//
+// remesh() with a selection uses its features exactly as given. It merges
+// vertices, flips planar edges (never a feature) and removes caps on the
+// features (a feature split by a cap's apex carries over to both halves)
+// as the options say, then remeshes.
+struct feature_selection {
+    // The feature edges, as pairs of input vertex indices (with merged
+    // vertices, the first input vertex at each position). May be edited
+    // before remeshing; boundary edges are features whether listed or not.
+    std::vector<int> features;
+    // The features the user added (pairs). They count as the user's in the
+    // rule that keeps a thin triangle from having three feature edges, and
+    // caps on them are left alone.
+    std::vector<int> added;
+    // For the creases selected: the normals of the surface on either side
+    // as selection judged them, past thin triangles (6 per pair in
+    // crease_edges). Used to place vertices on those creases.
+    std::vector<int> crease_edges;
+    std::vector<double> crease_sides;
+};
+
+// Throws as remesh() does.
+void select_features(const remesher_options& options,
+                     const std::vector<double>& coords, const std::vector<int>& tris,
+                     feature_selection& out);
+
+// Remeshes with the given features. The options' feature selection
+// settings and feature edits are not used.
+void remesh(const remesher_options& options,
+            const std::vector<double>& coords, const std::vector<int>& tris, const feature_selection& selection,
             std::vector<double>& out_coords, std::vector<int>& out_tris, std::vector<int>& out_features);
 
 // The feature edges the remesher finds on the input before remeshing
