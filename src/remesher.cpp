@@ -676,7 +676,8 @@ public:
     }
 
     void run() {
-        split_long_edges();
+        if (m_opts.presplit)
+            split_long_edges();
         for (int i = 0; i < m_opts.iterations; i++) {
             if (m_opts.progress)
                 m_opts.progress(i + 1, m_opts.iterations);

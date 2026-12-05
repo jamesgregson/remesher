@@ -60,7 +60,12 @@ struct remesher_options {
     // Whether boundary edges are split and collapsed too, as feature edges
     // (following refine_features and coarsen_features; their vertices stay
     // on the input's boundary). Off: boundary edges are kept as they are.
-    bool remesh_boundaries = false;
+    bool remesh_boundaries = true;
+
+    // Before the first iteration, split every edge longer than 4/3 of the
+    // target length (halving them pass by pass, with flips) so smoothing
+    // never acts next to triangles much larger than the target.
+    bool presplit = false;
 
     // Curvature-adaptive edge length: where the input curves sharply, edges
     // are shortened so the surface normal turns by at most about this many
@@ -98,7 +103,7 @@ struct remesher_options {
     // Before remeshing, merge input vertices with exactly the same
     // coordinates (see merge_coincident_vertices()), joining patches that
     // were exported separately so their seams are not treated as boundaries.
-    bool merge_vertices = false;
+    bool merge_vertices = true;
 
     // Before remeshing, flip edges between coplanar input triangles where
     // that raises the smallest angle of the pair (see flip_planar_edges()).

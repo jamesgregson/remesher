@@ -126,8 +126,9 @@ struct params {
     float min_feature_length = 1.0f;   // fraction of the target edge length
     bool refine_features = true;
     bool coarsen_features = true;
-    bool remesh_boundaries = false;
-    bool merge_vertices = false;
+    bool remesh_boundaries = true;
+    bool presplit = false;
+    bool merge_vertices = true;
     bool align_diagonals = true;
     float align_min_angle = 30.f;
     bool flip_planar_input = true;
@@ -281,6 +282,7 @@ trimesh::remesher_options make_options(const app_state& st) {
     o.refine_features = st.p.refine_features;
     o.coarsen_features = st.p.coarsen_features;
     o.remesh_boundaries = st.p.remesh_boundaries;
+    o.presplit = st.p.presplit;
     o.merge_vertices = st.p.merge_vertices;
     o.align_diagonals = st.p.align_diagonals;
     o.align_min_angle = st.p.align_min_angle;
@@ -1244,6 +1246,14 @@ int main(int argc, char** argv) {
                      "feature edge. Each apex is inserted into the opposite edge\n"
                      "and moved by at most 1% of the edge length; a feature on\n"
                      "that edge carries over to both halves.");
+    sec_params.add<slikui::Checkbox>("Split long input edges first", st.p.presplit)
+        .on_change([&](bool v) {
+            st.p.presplit = v;
+            mark_dirty(st, now);
+        })
+        .set_tooltip("Before the first iteration, split every edge longer than\n"
+                     "4/3 of the edge length (with flips), so smoothing never\n"
+                     "acts next to triangles much larger than the edge length.");
     sec_params.add<slikui::Checkbox>("Flip edges for angles", st.p.flip_for_angles)
         .on_change([&](bool v) {
             st.p.flip_for_angles = v;

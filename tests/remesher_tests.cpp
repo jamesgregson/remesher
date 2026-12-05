@@ -451,7 +451,7 @@ void test_feature_selection() {
 }
 
 // camelhead has one open boundary of 56 edges about 0.02 long. At a target
-// of 0.05 the boundary is kept as it is by default; with remesh_boundaries
+// of 0.05 the boundary is kept as it is with remesh_boundaries off; on,
 // its edges are collapsed towards the target, and each boundary vertex
 // still has exactly two boundary edges (no pinched vertices).
 void test_remesh_boundaries() {
@@ -489,6 +489,7 @@ void test_remesh_boundaries() {
     };
     remesher_options opts;
     opts.target_edge_length = 0.05;
+    opts.remesh_boundaries = false;
     double mean_off = 0.0, mean_on = 0.0;
     const int off = boundary_stats(run_remesh(in, opts), mean_off);
     opts.remesh_boundaries = true;
@@ -588,6 +589,7 @@ void test_merge_vertices() {
     // as a remeshing step: the separately exported faces become one solid
     remesher_options opts;
     opts.target_edge_length = 0.2;
+    opts.merge_vertices = false;
     CHECK(!is_closed_manifold(run_remesh(make_split_cube(), opts)));
     opts.merge_vertices = true;
     const tri_mesh out = run_remesh(make_split_cube(), opts);

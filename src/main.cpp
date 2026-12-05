@@ -48,13 +48,15 @@ int main(int argc, const char** argv) {
     bool no_align = false;
     clopts.add_optional_parameter("-noalign",    ARGUMENT_FLAG, &no_align, 0, "don't flip diagonals to follow the input's curvature");
     clopts.add_optional_parameter("-alignangle", ARGUMENT_DOUBLE, &opts.align_min_angle, 1, "flips that align diagonals with the curvature may not create angles below this (degrees)");
-    bool merge = false;
-    clopts.add_optional_parameter("-merge",      ARGUMENT_FLAG, &merge, 0, "merge input vertices with exactly the same coordinates before remeshing");
+    bool no_merge = false;
+    clopts.add_optional_parameter("-nomerge",    ARGUMENT_FLAG, &no_merge, 0, "don't merge input vertices with exactly the same coordinates before remeshing");
     bool no_input_flip = false, no_angle_flip = false, no_valence_collapse = false, no_balance = false, no_valence4 = false, untracked = false, no_valence3 = false;
     clopts.add_optional_parameter("-noflip",     ARGUMENT_FLAG, &no_input_flip, 0, "don't flip edges between coplanar input triangles before remeshing");
     bool no_caps = false;
-    bool remesh_boundaries = false;
-    clopts.add_optional_parameter("-boundaries", ARGUMENT_FLAG, &remesh_boundaries, 0, "split and collapse boundary edges as feature edges");
+    bool keep_boundaries = false;
+    bool presplit = false;
+    clopts.add_optional_parameter("-presplit",   ARGUMENT_FLAG, &presplit, 0, "split long input edges before the first iteration");
+    clopts.add_optional_parameter("-keepboundaries", ARGUMENT_FLAG, &keep_boundaries, 0, "don't split or collapse boundary edges");
     clopts.add_optional_parameter("-nocaps",     ARGUMENT_FLAG, &no_caps, 0, "don't remove input caps (smallest angle < 1 deg, largest > 150) on the crease network before remeshing");
     clopts.add_optional_parameter("-noangleflip", ARGUMENT_FLAG, &no_angle_flip, 0, "don't flip non-feature edges to improve angles after each iteration");
     clopts.add_optional_parameter("-novalence", ARGUMENT_FLAG, &no_valence_collapse, 0, "don't collapse edges between two valence-5 vertices");
@@ -64,11 +66,12 @@ int main(int argc, const char** argv) {
     clopts.add_optional_parameter("-untracked", ARGUMENT_FLAG, &untracked, 0, "project onto the nearest input point anywhere instead of walking the input surface from each vertex's own triangle");
     if (!clopts.parse(argc, argv))
         return 1;
-    opts.merge_vertices = merge;
+    opts.merge_vertices = !no_merge;
     opts.align_diagonals = !no_align;
     opts.flip_planar_input = !no_input_flip;
     opts.remove_feature_caps = !no_caps;
-    opts.remesh_boundaries = remesh_boundaries;
+    opts.remesh_boundaries = !keep_boundaries;
+    opts.presplit = presplit;
     opts.flip_for_angles = !no_angle_flip;
     opts.collapse_valence5_pairs = !no_valence_collapse;
     opts.balance_valence = !no_balance;
