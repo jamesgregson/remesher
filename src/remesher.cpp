@@ -1078,18 +1078,32 @@ private:
 
         std::vector<char> keep(creases.size());
         std::vector<std::pair<vec3d, vec3d>> sides(creases.size());
+        std::vector<std::vector<key>> reached(creases.size());  // creases within w
         for (size_t i = 0; i < creases.size(); i++) {
             const crease& e = creases[i];
             sides[i] = {unit_normal(e.t), unit_normal(e.n)};
-            keep[i] = keep_crease(e.a, e.b, e.t, e.n, e.cos, sides[i].first, sides[i].second);
+            keep[i] = keep_crease(e.a, e.b, e.t, e.n, e.cos, sides[i].first, sides[i].second, &reached[i]);
         }
 
         // A closed loop of creases with no junction or line end on it (the
-        // rim of a hole, say) is always kept whole: removing a loop changes
-        // what the mesh is, so only the user may (removed_features). Not
-        // the three edges of a single triangle, though: those are judged
-        // edge by edge like any other creases.
+        // rim of a hole, say) is kept whole: removing a loop changes what
+        // the mesh is, so only the user may (removed_features). Not the
+        // three edges of a single triangle, though: those are judged edge
+        // by edge like any other creases. Nor a loop the strip filter
+        // dropped every crease of: the rule only fills the gaps in a loop
+        // the filter kept part of. Nor a loop running beside a kept
+        // crease: of two lines closer than the strip width, one is kept.
+        // Loops go sharpest first (by mean dihedral cosine), so of two
+        // close loops the sharper is the one kept; a loop is skipped if a
+        // crease the strip filter dropped from it is within the strip width
+        // of a kept crease not on the loop, or of a crease on the loop that
+        // it shares no vertex with (the loop is narrower than the strip
+        // width there, like a step lower than it).
         {
+            std::map<key, size_t> index_of;
+            for (size_t i = 0; i < creases.size(); i++)
+                index_of[key_of(creases[i].a->id(), creases[i].b->id())] = i;
+            std::vector<std::vector<size_t>> loops;
             std::map<int, std::vector<size_t>> at;  // vertex id -> creases
             for (size_t i = 0; i < creases.size(); i++) {
                 at[creases[i].a->id()].push_back(i);
@@ -1128,6 +1142,44 @@ private:
                                                                  creases[loop[1]].a == creases[loop[0]].b
                                                              ? creases[loop[1]].b
                                                              : creases[loop[1]].a))
+                    continue;
+                loops.push_back(std::move(loop));
+            }
+            std::vector<std::pair<double, size_t>> order;
+            for (size_t l = 0; l < loops.size(); l++) {
+                double sum = 0.0;
+                for (size_t i : loops[l]) sum += creases[i].cos;
+                order.emplace_back(sum / double(loops[l].size()), l);
+            }
+            std::sort(order.begin(), order.end());
+            for (const auto& [mean_cos, l] : order) {
+                const std::vector<size_t>& loop = loops[l];
+                const std::set<size_t> members(loop.begin(), loop.end());
+                // a loop the strip filter dropped whole is too small or
+                // too flat for the output; it only fills in loops it kept
+                // part of
+                if (std::none_of(loop.begin(), loop.end(), [&](size_t i) { return keep[i] != 0; }))
+                    continue;
+                bool beside_kept = false;
+                for (size_t i : loop) {
+                    if (keep[i])
+                        continue;
+                    for (const key& k : reached[i]) {
+                        auto it = index_of.find(k);
+                        if (it == index_of.end())
+                            continue;
+                        const size_t j = it->second;
+                        if (members.count(j)) {
+                            // the loop is narrower than the strip width
+                            const crease &x = creases[i], &y = creases[j];
+                            if (x.a != y.a && x.a != y.b && x.b != y.a && x.b != y.b)
+                                beside_kept = true;
+                        } else if (keep[j]) {
+                            beside_kept = true;
+                        }
+                    }
+                }
+                if (beside_kept)
                     continue;
                 for (size_t i : loop) {
                     if (!keep[i])
@@ -1396,14 +1448,25 @@ private:
     // from points near both ends and the middle, and kept if any passes
     // (two lines that meet at a shallow angle are close only near where
     // they meet).
+    //
+    // reached, if given, receives the sharpest edge each walk crossed when
+    // that edge is itself sharper than the feature angle: the creases
+    // within w of this one.
     bool keep_crease(const vertex* a, const vertex* b, const triangle* t, const triangle* n, double c,
-                     vec3d& nt, vec3d& nn) const {
+                     vec3d& nt, vec3d& nn, std::vector<std::pair<int, int>>* reached = nullptr) const {
         if (!(m_opts.feature_strip_width > 0.0))
             return true;
         const double w = m_opts.feature_strip_width * target_size((a->pos() + b->pos()) * 0.5);
         const std::pair<int, int> key(std::min(a->id(), b->id()), std::max(a->id(), b->id()));
+        bool kept = false;
         for (double f : {0.5, 0.1, 0.9}) {
             const strip_side st = walk_across(t, a, b, f, w), sn = walk_across(n, a, b, f, w);
+            if (reached)
+                for (const strip_side* s : {&st, &sn})
+                    if (s->min_cos < m_feature_threshold)
+                        reached->push_back(s->min_key);
+            if (kept)
+                continue;
             // a crease within w of a boundary: the boundary is the line kept
             if (st.boundary || sn.boundary)
                 continue;
@@ -1412,10 +1475,12 @@ private:
             if (sharpest(c, key, st) && sharpest(c, key, sn)) {
                 nt = st.normal;
                 nn = sn.normal;
-                return true;
+                kept = true;
+                if (!reached)
+                    return true;
             }
         }
-        return false;
+        return kept;
     }
 
     // Whether a crease with dihedral cosine c and vertex ids key is sharper
