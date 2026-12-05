@@ -19,7 +19,10 @@ namespace trimesh {
 // and their orientation. Returns the number of flips made.
 //
 // Throws std::invalid_argument if a triangle index is out of range.
-int flip_planar_edges(const std::vector<double>& coords, std::vector<int>& tris);
+//
+// Edges listed in fixed_edges (pairs of vertex indices) are never flipped.
+int flip_planar_edges(const std::vector<double>& coords, std::vector<int>& tris,
+                      const std::vector<int>* fixed_edges = nullptr);
 
 }  // namespace trimesh
 

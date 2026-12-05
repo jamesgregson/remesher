@@ -4,7 +4,7 @@
 // live, side by side with the input. Remeshing runs on a worker thread so
 // the UI stays responsive; a newer request cancels an older one.
 //
-// Usage: remesher_viewer [mesh.obj] [--up x|y|z] [--snapshot out.ppm [--focus-next]]
+// Usage: remesher_viewer [mesh.obj] [--up x|y|z] [--smooth] [--snapshot out.ppm [--focus-next]]
 //   --snapshot renders one frame once the first remesh finishes, writes it
 //   as a PPM image and exits (handy for docs and smoke tests). With
 //   --focus-next the camera first moves to the first degenerate triangle.
@@ -14,6 +14,9 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cmath>
+#include <functional>
+#include <set>
 #include <cstdio>
 #include <filesystem>
 #include <memory>
@@ -25,6 +28,7 @@
 #include "mesh_data.h"
 #include "obj_io.h"
 #include "remesher.h"
+#include "feature_edit.h"
 #include "render.h"
 
 #ifndef REMESHER_MESH_DIR
@@ -42,6 +46,7 @@ namespace {
 
 struct remesh_result {
     mesh_data mesh;
+    std::vector<int> features;  // the remesher's feature edges, index pairs
     double seconds = 0;
     std::string error;
     bool cancelled = false;
@@ -83,7 +88,7 @@ private:
         };
         const auto t0 = std::chrono::steady_clock::now();
         try {
-            trimesh::remesh(opts, in.coords, in.tris, result_.mesh.coords, result_.mesh.tris);
+            trimesh::remesh(opts, in.coords, in.tris, result_.mesh.coords, result_.mesh.tris, result_.features);
         } catch (const cancelled&) {
             result_.cancelled = true;
         } catch (const std::exception& e) {
@@ -109,9 +114,16 @@ struct params {
     float size = 0.02f;  // target edge length as a fraction of the bounding box
     float feature_angle = 45.f;
     int iterations = 10;
+    float curvature_angle = 0.f;  // degrees; 0: uniform edge length
+    float max_refinement = 10.f;  // target edge / shortest edge
     int min_loop_vertices = 8;
+    float feature_strip_width = 0.3f;  // fraction of the target edge length
+    float min_feature_length = 1.0f;   // fraction of the target edge length
     bool refine_features = true;
     bool coarsen_features = true;
+    bool merge_vertices = false;
+    bool align_diagonals = true;
+    float align_min_angle = 30.f;
     bool flip_planar_input = true;
     bool flip_for_angles = true;
     bool collapse_valence5_pairs = true;
@@ -119,6 +131,13 @@ struct params {
     bool remove_valence4 = true;
     bool tracked_projection = true;
     bool remove_valence3 = true;
+};
+
+// What is drawn over one view's mesh.
+struct view_overlays {
+    bool features = true;
+    bool degeneracy[kDegeneracyKinds] = {true, true, true, true};
+    bool valence[2] = {false, false};  // below 6, above 6
 };
 
 struct app_state {
@@ -131,15 +150,28 @@ struct app_state {
 
     // latest result
     mesh_data output;
+    edge_list output_features;  // as the remesher left them
     quality_stats output_quality;
     double output_seconds = 0;
     gpu_mesh output_gpu;
+
+    // overlays drawn on each view, set from its pop-over: 0 input, 1 remeshed
+    view_overlays overlays[2];
+
+    // hand edits to the input's features, as canonical vertex pairs (see
+    // feature_editor), passed to the remesher as added_features and
+    // removed_features
+    std::set<edge_key> added_features, removed_features;
+    std::vector<std::pair<std::set<edge_key>, std::set<edge_key>>> edit_history;  // for Undo
+    bool edit_features = false;  // clicks in the input view toggle feature edges
+    std::set<edge_key> input_features;  // as found with the edits, for picking
+    feature_editor editor;
 
     // controls
     params p;
     view_mode mode = view_mode::compare;
     bool wireframe = true;
-    bool show_features = true;
+    bool smooth_shading = false;
     bool auto_remesh = true;
     camera cam;
 
@@ -153,14 +185,13 @@ struct app_state {
 
     // degenerate triangle highlighting
     float thin_angle = 1.f;  // degrees; smaller minimum angles count as caps/needles
-    bool show_degeneracy[kDegeneracyKinds] = {true, true, true, true};
     degeneracy_report input_degeneracies, output_degeneracies;
     bool degeneracies_dirty = false;  // also covers the valence highlights
-    bool show_valence[2] = {false, false};  // below 6, above 6
     valence_report input_valence, output_valence;
     int focus_index = -1;  // position in the list stepped through by Previous/Next
 };
 
+const char* const kValenceNames[2] = {"Valence below 6", "Valence above 6"};
 const char* const kDegeneracyNames[kDegeneracyKinds] = {"Coincident vertices", "Zero-area caps", "Thin caps",
                                                          "Needles"};
 // Hover text explaining a degeneracy kind; thin_angle is the current
@@ -204,9 +235,16 @@ trimesh::remesher_options make_options(const app_state& st) {
     o.target_edge_length = st.p.size * st.box.longest_side;
     o.feature_angle = st.p.feature_angle;
     o.iterations = st.p.iterations;
+    o.curvature_angle = st.p.curvature_angle;
+    o.max_refinement = st.p.max_refinement;
     o.min_loop_vertices = st.p.min_loop_vertices;
+    o.feature_strip_width = st.p.feature_strip_width;
+    o.min_feature_length = st.p.min_feature_length;
     o.refine_features = st.p.refine_features;
     o.coarsen_features = st.p.coarsen_features;
+    o.merge_vertices = st.p.merge_vertices;
+    o.align_diagonals = st.p.align_diagonals;
+    o.align_min_angle = st.p.align_min_angle;
     o.flip_planar_input = st.p.flip_planar_input;
     o.flip_for_angles = st.p.flip_for_angles;
     o.collapse_valence5_pairs = st.p.collapse_valence5_pairs;
@@ -214,6 +252,9 @@ trimesh::remesher_options make_options(const app_state& st) {
     o.remove_valence4 = st.p.remove_valence4;
     o.tracked_projection = st.p.tracked_projection;
     o.remove_valence3 = st.p.remove_valence3;
+    for (const edge_key& e : st.added_features) o.added_features.insert(o.added_features.end(), {e.first, e.second});
+    for (const edge_key& e : st.removed_features)
+        o.removed_features.insert(o.removed_features.end(), {e.first, e.second});
     return o;
 }
 
@@ -241,6 +282,48 @@ void mark_dirty(app_state& st, double now) {
     st.ui_dirty = true;
 }
 
+// Adds (add = true) or removes edge e from the input's features, as an
+// edit on top of what the remesher finds.
+void set_feature(app_state& st, const edge_key& e, bool add) {
+    std::set<edge_key>& undo = add ? st.removed_features : st.added_features;
+    std::set<edge_key>& doo = add ? st.added_features : st.removed_features;
+    if (undo.erase(e)) return;
+    // already as asked without an edit: nothing to record
+    if (st.input_features.count(e) == size_t(add)) return;
+    doo.insert(e);
+}
+
+// A click at pos in the input's view (rectangle pane) while editing
+// features toggles the edge nearest to it: a feature edge stops being one,
+// any other edge becomes one. Returns a message to show, if any.
+std::string edit_click(app_state& st, slikui::Vec2 pos, slikui::Rect pane) {
+    if (!st.input || pane.w <= 0 || pane.h <= 0) return {};
+    if (!st.editor.built_for(st.input.get(), st.p.merge_vertices))
+        st.editor.build(*st.input, st.box.center, st.p.merge_vertices);
+    const mat4 view = st.cam.view(), proj = st.cam.projection(pane.w / pane.h);
+    auto project = [&](const double p[3], float& x, float& y, float& depth) {
+        float e[4], c[4];
+        for (int r = 0; r < 4; r++)
+            e[r] = view.m[r] * float(p[0]) + view.m[4 + r] * float(p[1]) + view.m[8 + r] * float(p[2]) + view.m[12 + r];
+        for (int r = 0; r < 4; r++)
+            c[r] = proj.m[r] * e[0] + proj.m[4 + r] * e[1] + proj.m[8 + r] * e[2] + proj.m[12 + r] * e[3];
+        if (c[3] <= 1e-9f) return false;
+        x = pane.x + (c[0] / c[3] * 0.5f + 0.5f) * pane.w;
+        y = pane.y + (0.5f - c[1] / c[3] * 0.5f) * pane.h;
+        depth = -e[2];
+        return true;
+    };
+    const feature_editor::pick hit = st.editor.pick_at(pos.x, pos.y, project);
+    constexpr float kEdgeReach = 10.f;  // points
+    if (!hit.hit || hit.edge_distance > kEdgeReach) return {};
+    if (st.editor.is_boundary(hit.edge)) return "Boundary edges are always features";
+    st.edit_history.emplace_back(st.added_features, st.removed_features);
+    set_feature(st, hit.edge, st.input_features.count(hit.edge) == 0);
+    st.features_dirty = true;
+    st.ui_dirty = true;
+    return {};
+}
+
 // Loads a mesh, replacing the current input. Returns an error message, or
 // an empty string on success.
 std::string load_mesh(app_state& st, const std::string& path) {
@@ -262,6 +345,10 @@ std::string load_mesh(app_state& st, const std::string& path) {
     st.output_gpu.release();
     st.cam.frame(float(st.box.radius));
     st.features_dirty = true;
+    st.added_features.clear();
+    st.removed_features.clear();
+    st.edit_history.clear();
+    st.input_features.clear();
     st.dirty = true;
     st.dirty_since = -1e9;  // remesh straight away
     st.ui_dirty = true;
@@ -278,6 +365,8 @@ std::string poll_jobs(app_state& st) {
     if (r.cancelled) return {};
     if (!r.error.empty()) return "Remeshing failed: " + r.error;
     st.output = std::move(r.mesh);
+    st.output_features.clear();
+    for (size_t i = 0; i + 1 < r.features.size(); i += 2) st.output_features.emplace_back(r.features[i], r.features[i + 1]);
     st.output_seconds = r.seconds;
     st.output_quality = compute_quality(st.output);
     st.output_gpu.set_surface(st.output, st.box.center);
@@ -286,12 +375,29 @@ std::string poll_jobs(app_state& st) {
     return {};
 }
 
+// The feature lines drawn are the remesher's own: for the input, the
+// features it finds before remeshing (with the current feature angle and
+// preprocessing); for the output, the feature edges it preserved in the
+// last result.
 void refresh_features(app_state& st) {
     if (!st.features_dirty) return;
     st.features_dirty = false;
-    if (st.input) st.input_gpu.set_features(*st.input, feature_edges(*st.input, st.p.feature_angle), st.box.center);
-    if (!st.output.empty())
-        st.output_gpu.set_features(st.output, feature_edges(st.output, st.p.feature_angle), st.box.center);
+    if (st.input) {
+        std::vector<int> pairs;
+        edge_list edges;
+        try {
+            trimesh::find_feature_edges(make_options(st), st.input->coords, st.input->tris, pairs);
+        } catch (const std::exception&) {
+            pairs.clear();
+        }
+        st.input_features.clear();
+        for (size_t i = 0; i + 1 < pairs.size(); i += 2) {
+            edges.emplace_back(pairs[i], pairs[i + 1]);
+            st.input_features.insert(make_edge_key(pairs[i], pairs[i + 1]));
+        }
+        st.input_gpu.set_features(*st.input, edges, st.box.center);
+    }
+    if (!st.output.empty()) st.output_gpu.set_features(st.output, st.output_features, st.box.center);
 }
 
 void refresh_degeneracies(app_state& st) {
@@ -321,7 +427,7 @@ std::vector<int> degenerate_list(const app_state& st) {
     const degeneracy_report& r = navigating_input(st) ? st.input_degeneracies : st.output_degeneracies;
     std::vector<int> out;
     for (int k = 0; k < kDegeneracyKinds; k++)
-        if (st.show_degeneracy[k]) out.insert(out.end(), r.tris[k].begin(), r.tris[k].end());
+        if (st.overlays[navigating_input(st) ? 0 : 1].degeneracy[k]) out.insert(out.end(), r.tris[k].begin(), r.tris[k].end());
     return out;
 }
 
@@ -379,6 +485,11 @@ public:
     slikui::Widget* hint = nullptr;
     slikui::Widget* caption_left = nullptr;
     slikui::Widget* caption_right = nullptr;
+    // buttons opening each view's overlay pop-over: 0 input, 1 remeshed
+    slikui::Widget* overlay_button[2] = {};
+    // a left click (press and release without dragging) on the input's
+    // view: the point and that view's rectangle
+    std::function<void(slikui::Vec2, slikui::Rect)> on_input_click;
     slikui::Rect scene;  // the 3D area, in logical pixels
 
     slikui::Size measure(const slikui::Constraints& c) override { return c.clamp({960.f, 640.f}); }
@@ -409,6 +520,15 @@ public:
             const slikui::Size s = caption_right->measure(slikui::Constraints::loose({inner.w, inner.h}));
             caption_right->arrange({scene.x + scene.w * 0.5f + margin, inner.y, s.w, s.h});
         }
+        // each view's overlay button in its top right corner
+        for (int v = 0; v < 2; v++) {
+            slikui::Widget* b = overlay_button[v];
+            if (!b || !st) continue;
+            b->visible = split || (st->mode == view_mode::input) == (v == 0);
+            const slikui::Size s = b->measure(slikui::Constraints::loose({inner.w, inner.h}));
+            const float right = split && v == 0 ? scene.x + scene.w * 0.5f - margin : inner.right();
+            b->arrange({right - s.w, inner.y, s.w, s.h});
+        }
     }
 
     bool on_event(const slikui::Event& e) override {
@@ -416,7 +536,16 @@ public:
         switch (e.type) {
         case T::MousePress:
             if (!st || !scene.contains(e.pos) || drag_button_ >= 0) return false;
+            if (e.button == slikui::MouseLeft && e.clicks == 2) {
+                // double click: fit the mesh to its pane, keeping the orientation
+                const mesh_data* m = st->input ? st->input.get() : &st->output;
+                const float w = st->mode == view_mode::compare ? scene.w * 0.5f : scene.w;
+                if (scene.h > 0) st->cam.fit(m->coords, st->box.center, w / scene.h);
+                return true;
+            }
             drag_button_ = e.button;
+            press_pos_ = e.pos;
+            moved_ = false;
             // right: zoom; middle or shift: pan; otherwise rotate
             drag_ = e.button == slikui::MouseRight                          ? drag_mode::zoom
                     : e.button == slikui::MouseMiddle || e.shift() ? drag_mode::pan
@@ -437,6 +566,7 @@ public:
             return true;
         case T::MouseMove:
             if (drag_button_ < 0) return false;
+            if (std::hypot(e.pos.x - press_pos_.x, e.pos.y - press_pos_.y) > kClickSlop) moved_ = true;
             if (drag_ == drag_mode::pan)
                 st->cam.pan(e.delta.x, e.delta.y, st->mode == view_mode::compare ? scene.w * 0.5f : scene.w,
                             scene.h);
@@ -449,6 +579,11 @@ public:
             if (e.button != drag_button_) return false;
             drag_button_ = -1;
             ctx->release_mouse(this);
+            if (!moved_ && e.button == slikui::MouseLeft && on_input_click && st && st->mode != view_mode::output) {
+                slikui::Rect pane = scene;
+                if (st->mode == view_mode::compare) pane.w *= 0.5f;
+                if (pane.contains(press_pos_)) on_input_click(press_pos_, pane);
+            }
             return true;
         case T::Scroll:
             if (!st || !scene.contains(e.pos)) return false;
@@ -465,6 +600,10 @@ private:
     enum class drag_mode { rotate, pan, zoom };
     // vertical drag distance equivalent to one scroll-wheel step
     static constexpr float kPixelsPerZoomTick = 20.f;
+    // a press and release closer than this (points) is a click, not a drag
+    static constexpr float kClickSlop = 4.f;
+    slikui::Vec2 press_pos_;
+    bool moved_ = false;
 
     int drag_button_ = -1;
     drag_mode drag_ = drag_mode::rotate;
@@ -496,6 +635,65 @@ slikui::Panel& add_overlay(slikui::Widget& parent, const std::string& text, slik
     return p;
 }
 
+// Opens the pop-over of overlay toggles for one view (0 input, 1 remeshed)
+// under its button. Counts are those of that view's mesh when opened.
+void open_overlay_popover(slikui::Context& ctx, app_state& st, int v, slikui::Widget& anchor) {
+    auto panel = std::make_unique<slikui::Panel>();
+    panel->set_padding(slikui::Padding::sym(12, 10));
+    panel->set_gap(8);
+    panel->set_background(ctx.theme().surface);
+    panel->set_border(ctx.theme().border);
+    panel->set_radius(ctx.theme().radius);
+    view_overlays& o = st.overlays[v];
+    const bool have = v == 0 ? bool(st.input) : !st.output.empty();
+    const degeneracy_report& degen = v == 0 ? st.input_degeneracies : st.output_degeneracies;
+    const valence_report& valence = v == 0 ? st.input_valence : st.output_valence;
+    auto count = [&](int n) { return have ? with_commas(n) : std::string("-"); };
+    auto changed = [&st] {
+        st.focus_index = -1;
+        st.ui_dirty = true;
+    };
+
+    panel->add<slikui::Label>(v == 0 ? "Show on the input" : "Show on the remeshed mesh")
+        .set_color(ctx.theme().text_dim);
+    {
+        auto& row = panel->add<slikui::Row>();
+        row.set_gap(8);
+        row.set_cross(slikui::CrossMode::Center);
+        row.add<color_chip>(feature_color());
+        row.add<slikui::Checkbox>("Feature edges", o.features).on_change([&o, changed](bool b) {
+            o.features = b;
+            changed();
+        });
+    }
+    for (int k = 0; k < kDegeneracyKinds; k++) {
+        auto& row = panel->add<slikui::Row>();
+        row.set_gap(8);
+        row.set_cross(slikui::CrossMode::Center);
+        row.add<color_chip>(degeneracy_color(degeneracy(k)));
+        row.add<slikui::Checkbox>(kDegeneracyNames[k], o.degeneracy[k]).on_change([&o, k, changed](bool b) {
+            o.degeneracy[k] = b;
+            changed();
+        });
+        row.add<slikui::Label>(count(degen.count(degeneracy(k)))).set_color(ctx.theme().text_dim);
+        row.set_tooltip(degeneracy_tip(degeneracy(k), st.thin_angle));
+        for (auto& child : row.children) child->set_tooltip(degeneracy_tip(degeneracy(k), st.thin_angle));
+    }
+    for (int k = 0; k < 2; k++) {
+        auto& row = panel->add<slikui::Row>();
+        row.set_gap(8);
+        row.set_cross(slikui::CrossMode::Center);
+        row.add<color_chip>(valence_color(k == 1));
+        row.add<slikui::Checkbox>(kValenceNames[k], o.valence[k]).on_change([&o, k, changed](bool b) {
+            o.valence[k] = b;
+            changed();
+        });
+        row.add<slikui::Label>(count(int((k == 0 ? valence.low : valence.high).size())))
+            .set_color(ctx.theme().text_dim);
+    }
+    ctx.push_popup(std::move(panel), anchor, slikui::PopupDir::Below);
+}
+
 // Widgets whose contents change as the app runs.
 struct ui_refs {
     slikui::Label* file = nullptr;
@@ -513,6 +711,9 @@ struct ui_refs {
     slikui::Row* degeneracy_rows[kDegeneracyKinds] = {};
     slikui::Label* degeneracy_focus = nullptr;
     slikui::Label* valence_counts[2] = {};
+    slikui::Label* edit_status = nullptr;
+    slikui::Button* edit_undo = nullptr;
+    slikui::Button* edit_clear = nullptr;
 };
 
 void update_ui(app_state& st, ui_refs& ui) {
@@ -552,6 +753,15 @@ void update_ui(app_state& st, ui_refs& ui) {
         const auto count = [k](const valence_report& r) { return int((k == 0 ? r.low : r.high).size()); };
         ui.valence_counts[k]->set_text(with_commas(count(st.input_valence)) + "  /  " +
                                        (have_output ? with_commas(count(st.output_valence)) : std::string("-")));
+    }
+
+    {
+        std::string text = std::to_string(st.added_features.size()) + " edges added, " +
+                           std::to_string(st.removed_features.size()) + " removed";
+        if (st.edit_features) text += "\nClick an edge to make it a feature or not.";
+        ui.edit_status->set_text(text);
+        ui.edit_undo->enabled = !st.edit_history.empty();
+        ui.edit_clear->enabled = !st.added_features.empty() || !st.removed_features.empty();
     }
 
     if (running) {
@@ -632,6 +842,7 @@ struct cli_args {
     std::string snapshot;
     int up_axis = 2;
     bool focus_next = false;
+    bool smooth = false;
 };
 
 cli_args parse_args(int argc, char** argv) {
@@ -640,6 +851,8 @@ cli_args parse_args(int argc, char** argv) {
         const std::string arg = argv[i];
         if (arg == "--snapshot" && i + 1 < argc)
             a.snapshot = argv[++i];
+        else if (arg == "--smooth")
+            a.smooth = true;
         else if (arg == "--focus-next")
             a.focus_next = true;
         else if (arg == "--up" && i + 1 < argc)
@@ -672,6 +885,7 @@ int main(int argc, char** argv) {
 
     app_state st;
     st.cam.up_axis = args.up_axis;
+    st.smooth_shading = args.smooth;
     ui_refs ui;
     double now = 0;
 
@@ -743,10 +957,49 @@ int main(int argc, char** argv) {
         st.features_dirty = true;
         mark_dirty(st, now);
     }).set_step(1.f);
+    add_param_slider(sec_params, "Thin feature strip width", 0.f, 1.f, st.p.feature_strip_width, "%.2f",
+                     [&](float v) {
+                         st.p.feature_strip_width = v;
+                         st.features_dirty = true;
+                         mark_dirty(st, now);
+                     })
+        .set_tooltip("Input triangles with a height below this fraction of the\n"
+                     "edge length are thin (needles, slivers, caps). Creases\n"
+                     "beside them are measured across them: folds made by a bad\n"
+                     "triangle are dropped, and a crease split over a sliver\n"
+                     "keeps one line. 0: off.");
+    add_param_slider(sec_params, "Min crease length", 0.f, 4.f, st.p.min_feature_length, "%.2f",
+                     [&](float v) {
+                         st.p.min_feature_length = v;
+                         st.features_dirty = true;
+                         mark_dirty(st, now);
+                     })
+        .set_tooltip("Dangling crease lines and small crease loops shorter than\n"
+                     "this many edge lengths are dropped. Boundaries are kept.\n"
+                     "0: off.");
     add_param_slider(sec_params, "Iterations", 1.f, 40.f, float(st.p.iterations), "%.0f", [&](float v) {
         st.p.iterations = int(v + 0.5f);
         mark_dirty(st, now);
     }).set_step(1.f);
+    add_param_slider(sec_params, "Curvature angle", 0.f, 45.f, st.p.curvature_angle, "%.0f deg",
+                     [&](float v) {
+                         st.p.curvature_angle = v;
+                         mark_dirty(st, now);
+                     })
+        .set_step(1.f)
+        .set_tooltip("Shorten edges where the surface curves, so its normal\n"
+                     "turns by at most about this angle along one edge (down to\n"
+                     "the edge length / max refinement). Input facets larger than\n"
+                     "the edge length are flat, so they are not refined.\n"
+                     "0: uniform edge length.");
+    add_param_slider(sec_params, "Max refinement (target / shortest)", 1.f, 50.f, st.p.max_refinement, "%.1fx",
+                     [&](float v) {
+                         st.p.max_refinement = v;
+                         mark_dirty(st, now);
+                     })
+        .set_log_scale(true)
+        .set_tooltip("Curvature refinement never makes edges shorter than the\n"
+                     "target edge length divided by this. 1: no refinement.");
     add_param_slider(sec_params, "Min vertices per feature loop", 0.f, 32.f, float(st.p.min_loop_vertices), "%.0f",
                      [&](float v) {
                          st.p.min_loop_vertices = int(v + 0.5f);
@@ -763,9 +1016,38 @@ int main(int argc, char** argv) {
         st.p.coarsen_features = v;
         mark_dirty(st, now);
     });
+    sec_params.add<slikui::Checkbox>("Align diagonals with curvature", st.p.align_diagonals)
+        .on_change([&](bool v) {
+            st.p.align_diagonals = v;
+            mark_dirty(st, now);
+        })
+        .set_tooltip("Flip diagonals to run along the direction in which the\n"
+                     "input curves least (e.g. along a fillet, not across it),\n"
+                     "so they don't dent the surface. Uses the input's\n"
+                     "curvature tensor; no effect where curvature is the\n"
+                     "same in every direction.");
+    add_param_slider(sec_params, "Alignment min angle", 0.f, 60.f, st.p.align_min_angle, "%.0f deg",
+                     [&](float v) {
+                         st.p.align_min_angle = v;
+                         mark_dirty(st, now);
+                     })
+        .set_step(1.f)
+        .set_tooltip("Flips that align diagonals may not create a triangle\n"
+                     "angle below this (unless one was already there).\n"
+                     "Lower aligns more, with thinner triangles.");
+    sec_params.add<slikui::Checkbox>("Merge coincident vertices", st.p.merge_vertices)
+        .on_change([&](bool v) {
+            st.p.merge_vertices = v;
+            st.features_dirty = true;
+            mark_dirty(st, now);
+        })
+        .set_tooltip("Before remeshing, merge input vertices at exactly the\n"
+                     "same position, joining patches exported separately so\n"
+                     "their seams are not treated as boundaries.");
     sec_params.add<slikui::Checkbox>("Flip planar input edges", st.p.flip_planar_input)
         .on_change([&](bool v) {
             st.p.flip_planar_input = v;
+            st.features_dirty = true;
             mark_dirty(st, now);
         })
         .set_tooltip("Before remeshing, flip edges between flat input triangles\n"
@@ -837,6 +1119,40 @@ int main(int argc, char** argv) {
     ui.status = &sec_params.add<slikui::Label>("");
     ui.status->set_color(ctx.theme().text_dim);
 
+    // Feature edits
+    auto& sec_edit = acc.add_section("Feature edits", true);
+    sec_edit.set_gap(8);
+    sec_edit.add<slikui::Checkbox>("Edit features in the input view", st.edit_features)
+        .on_change([&](bool v) {
+            st.edit_features = v;
+            st.ui_dirty = true;
+        })
+        .set_tooltip("A click on an edge in the input view toggles whether\n"
+                     "it is a feature (dragging still turns the view). Edits are kept until\n"
+                     "another mesh is opened, and the remesher treats them as\n"
+                     "decided: the feature angle and filters don't change them.");
+    ui.edit_status = &sec_edit.add<slikui::Label>("");
+    ui.edit_status->set_color(ctx.theme().text_dim);
+    auto& edit_row = sec_edit.add<slikui::Row>();
+    edit_row.set_gap(8);
+    ui.edit_undo = &edit_row.add<slikui::Button>("Undo");
+    ui.edit_undo->on_click([&] {
+        if (st.edit_history.empty()) return;
+        st.added_features = st.edit_history.back().first;
+        st.removed_features = st.edit_history.back().second;
+        st.edit_history.pop_back();
+        st.features_dirty = true;
+        mark_dirty(st, now);
+    });
+    ui.edit_clear = &edit_row.add<slikui::Button>("Clear");
+    ui.edit_clear->on_click([&] {
+        st.edit_history.emplace_back(st.added_features, st.removed_features);
+        st.added_features.clear();
+        st.removed_features.clear();
+        st.features_dirty = true;
+        mark_dirty(st, now);
+    });
+
     // Display
     auto& sec_view = acc.add_section("Display", true);
     sec_view.set_gap(8);
@@ -857,9 +1173,13 @@ int main(int argc, char** argv) {
         .set_selected(size_t(st.cam.up_axis))
         .on_change([&](size_t i) { st.cam.up_axis = int(i); });
     sec_view.add<slikui::Checkbox>("Wireframe", st.wireframe).on_change([&](bool v) { st.wireframe = v; });
-    sec_view.add<slikui::Checkbox>("Feature edges", st.show_features).on_change([&](bool v) {
-        st.show_features = v;
-    });
+    sec_view.add<slikui::Checkbox>("Smooth shading", st.smooth_shading)
+        .on_change([&](bool v) { st.smooth_shading = v; })
+        .set_tooltip("Interpolate normals across the surface. Feature edges\n"
+                     "(set by the feature angle) and boundaries stay sharp.");
+    sec_view.add<slikui::Label>("Feature edges, degenerate triangles and irregular vertices\n"
+                                "are shown per view: use the layers button in each view.")
+        .set_color(ctx.theme().text_dim);
     sec_view.add<slikui::Button>("Reset view").on_click([&] { st.cam.frame(float(st.box.radius)); });
 
     // Degeneracy
@@ -873,12 +1193,7 @@ int main(int argc, char** argv) {
         ui.degeneracy_rows[k] = &row;
         row.set_gap(8);
         row.add<color_chip>(degeneracy_color(degeneracy(k)));
-        row.add<slikui::Checkbox>(kDegeneracyNames[k], st.show_degeneracy[k])
-            .on_change([&st, k](bool v) {
-                st.show_degeneracy[k] = v;
-                st.focus_index = -1;
-                st.ui_dirty = true;
-            });
+        row.add<slikui::Label>(kDegeneracyNames[k]);
         row.add<slikui::Spacer>();
         ui.degeneracy_counts[k] = &row.add<slikui::Label>("");
     }
@@ -900,7 +1215,7 @@ int main(int argc, char** argv) {
     auto& valence_head = sec_valence.add<slikui::Row>();
     valence_head.add<slikui::Spacer>();
     valence_head.add<slikui::Label>("input  /  remeshed").set_color(ctx.theme().text_dim);
-    const char* const valence_names[2] = {"Valence below 6", "Valence above 6"};
+    const char* const* valence_names = kValenceNames;
     const char* const valence_tips[2] = {
         "Interior vertices with fewer than 6 edges. In a regular\n"
         "triangle grid every vertex has 6; fewer means the\n"
@@ -912,9 +1227,7 @@ int main(int argc, char** argv) {
         auto& row = sec_valence.add<slikui::Row>();
         row.set_gap(8);
         row.add<color_chip>(valence_color(k == 1));
-        row.add<slikui::Checkbox>(valence_names[k], st.show_valence[k]).on_change([&st, k](bool v) {
-            st.show_valence[k] = v;
-        });
+        row.add<slikui::Label>(valence_names[k]);
         row.add<slikui::Spacer>();
         ui.valence_counts[k] = &row.add<slikui::Label>("");
         // the tip shows wherever the pointer is on the row
@@ -958,7 +1271,20 @@ int main(int argc, char** argv) {
     // ----- overlays inside the 3D view -----
     root.caption_left = &add_overlay(root, "", &ui.caption_left);
     root.caption_right = &add_overlay(root, "", &ui.caption_right);
-    root.hint = &add_overlay(root, "drag: rotate  |  right-drag or scroll: zoom  |  middle-drag or shift-drag: pan", nullptr);
+    for (int v = 0; v < 2; v++) {
+        auto& b = root.add<slikui::IconButton>(slikui::Icon::Layers);
+        b.set_tooltip(v == 0 ? "What to show on the input" : "What to show on the remeshed mesh");
+        b.on_click([&ctx, &st, &b, v] { open_overlay_popover(ctx, st, v, b); });
+        root.overlay_button[v] = &b;
+    }
+    root.on_input_click = [&](slikui::Vec2 pos, slikui::Rect pane) {
+        if (!st.edit_features) return;
+        const size_t edits = st.edit_history.size();
+        const std::string msg = edit_click(st, pos, pane);
+        if (!msg.empty()) toast(msg);
+        if (st.edit_history.size() != edits) mark_dirty(st, now);
+    };
+    root.hint = &add_overlay(root, "drag: rotate  |  right-drag or scroll: zoom  |  middle-drag or shift-drag: pan  |  double-click: fit", nullptr);
 
     // Ctrl+R / Cmd+R remeshes now
     for (unsigned mod : {unsigned(slikui::ModCtrl), unsigned(slikui::ModSuper)}) {
@@ -1006,18 +1332,24 @@ int main(int argc, char** argv) {
 
         const int sx = int(root.scene.x * scale), sw = int(root.scene.w * scale);
         const int sh = int(root.scene.h * scale), sy = fh - int((root.scene.y + root.scene.h) * scale);
-        draw_style in_style, out_style;
-        in_style.color[0] = 0.60f, in_style.color[1] = 0.67f, in_style.color[2] = 0.78f;
-        out_style.color[0] = 0.86f, out_style.color[1] = 0.80f, out_style.color[2] = 0.70f;
-        for (draw_style* s : {&in_style, &out_style}) {
+        draw_style styles[2];  // input, remeshed
+        styles[0].color[0] = 0.60f, styles[0].color[1] = 0.67f, styles[0].color[2] = 0.78f;
+        styles[1].color[0] = 0.86f, styles[1].color[1] = 0.80f, styles[1].color[2] = 0.70f;
+        for (int v = 0; v < 2; v++) {
+            draw_style* s = &styles[v];
+            const view_overlays& o = st.overlays[v];
             s->wireframe = st.wireframe;
-            s->features = st.show_features;
-            for (int k = 0; k < kDegeneracyKinds; k++) s->degeneracies[k] = st.show_degeneracy[k];
+            s->smooth = st.smooth_shading;
+            s->features = o.features;
+            s->feature_width = 3.f * scale;
+            s->feature_outline = 1.f * scale;
+            for (int k = 0; k < kDegeneracyKinds; k++) s->degeneracies[k] = o.degeneracy[k];
             s->marker_size = 10.f * scale;
-            s->valence_low = st.show_valence[0];
-            s->valence_high = st.show_valence[1];
+            s->valence_low = o.valence[0];
+            s->valence_high = o.valence[1];
             s->valence_marker_size = 7.f * scale;
         }
+        const draw_style &in_style = styles[0], &out_style = styles[1];
         switch (st.mode) {
         case view_mode::input: gfx.draw(st.input_gpu, st.cam, sx, sy, sw, sh, in_style); break;
         case view_mode::output: gfx.draw(st.output_gpu, st.cam, sx, sy, sw, sh, out_style); break;

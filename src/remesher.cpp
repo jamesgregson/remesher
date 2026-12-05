@@ -1,10 +1,13 @@
 #include "remesher.h"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdint>
 #include <limits>
+#include <map>
 #include <memory>
+#include <set>
 #include <stdexcept>
 #include <unordered_map>
 #include <unordered_set>
@@ -14,6 +17,7 @@
 #include <closest_point_on_mesh.h>
 
 #include "mesh.h"
+#include "merge_vertices.h"
 #include "planar_flip.h"
 
 namespace trimesh {
@@ -24,6 +28,13 @@ namespace {
 // pointers) stay valid if a vertex is deleted while edges are processed
 using edge = std::pair<int, int>;
 
+// Edges longer than kSplitRatio times their target length are split and
+// edges shorter than kCollapseRatio times it are collapsed (Botsch and
+// Kobbelt). A collapse may not leave an edge longer than the split limit,
+// or the two would undo each other.
+constexpr double kSplitRatio = 4.0 / 3.0;
+constexpr double kCollapseRatio = 4.0 / 5.0;
+
 // Collapses may not leave the local worst angle below this (radians),
 // unless it was already worse before.
 constexpr double kMinCollapseAngle = 1.0 * pi / 180.0;
@@ -32,6 +43,17 @@ constexpr double kMinCollapseAngle = 1.0 * pi / 180.0;
 // (radians), so rounding noise cannot make an edge flip back and forth.
 constexpr double kMinFlipGain = 1e-6;
 
+// Diagonals follow the surface's curvature: of the two diagonals of a quad
+// of triangles, the one along the direction in which the input curves less
+// bends the surface less, while the one across the curvature dents it (a
+// chip). Curvature along a direction comes from the input's curvature
+// tensor (see curvature_field). A diagonal counts as worse aligned when the
+// curvature along it exceeds the other's by more than this fraction of the
+// largest curvature there.
+constexpr double kAlignTolerance = 0.1;
+// Where the surface turns by less than this (radians) across the quad,
+// either diagonal fits and they are not compared.
+constexpr double kAlignFlatAngle = 1.0 * pi / 180.0;
 // Collapsing a pair of valence-5 vertices must leave every triangle around
 // the merged vertex with all angles at least this (radians).
 constexpr double kValenceCollapseAngle = 10.0 * pi / 180.0;
@@ -257,17 +279,323 @@ private:
     mutable int m_found = -1;
 };
 
+// Curvature-adaptive sizing (remesher_options::curvature_angle). Each
+// usable input triangle gets a size limit: the length over which the
+// surface normal turns by the curvature angle there. The size at any point
+// is the smallest limit plus half the distance from the triangle that set
+// it, so edge lengths change gradually, never above the target and never
+// below the target divided by remesher_options::max_refinement.
+class sizing_field {
+public:
+    // how fast the size may grow with distance from a curved region
+    static constexpr double kGradation = 0.5;
+    // triangles with an angle below this (radians) have no reliable normal
+    static constexpr double kUsableAngle = 1.0 * pi / 180.0;
+
+    // verts, tris: the input. turn: the curvature angle (radians); 0 makes
+    // the field uniform. crease: cosine of the feature angle. max_ratio:
+    // sizes never go below target / max_ratio (at least 1).
+    void build(const std::vector<vec3d>& verts, const std::vector<int>& tris, double target, double turn,
+               double crease, double max_ratio) {
+        m_target = target;
+        m_limits.clear();
+        m_grid.clear();
+        if (!(turn > 0.0) || tris.empty())
+            return;
+        const double cos_turn = std::cos(turn);
+        const int nt = int(tris.size() / 3);
+        auto corner = [&](int t, int k) -> const vec3d& { return verts[size_t(tris[3 * size_t(t) + size_t(k)])]; };
+
+        // centroid, unit normal (zero if unusable) and reach of each triangle
+        std::vector<vec3d> centre(static_cast<size_t>(nt)), normal(static_cast<size_t>(nt));
+        std::vector<double> reach(static_cast<size_t>(nt));
+        for (int t = 0; t < nt; t++) {
+            const vec3d &a = corner(t, 0), &b = corner(t, 1), &c = corner(t, 2);
+            centre[size_t(t)] = (a + b + c) / 3.0;
+            reach[size_t(t)] = std::max({(a - centre[size_t(t)]).length(), (b - centre[size_t(t)]).length(),
+                                         (c - centre[size_t(t)]).length()});
+            vec3d n = triangle_normal(a, b, c);
+            if (min_triangle_angle(a, b, c) < kUsableAngle || n.normalize() <= 0.0)
+                n = vec3d(0.0, 0.0, 0.0);
+            normal[size_t(t)] = n;
+        }
+
+        // triangles across each edge; edges with other than two triangles
+        // (boundaries, non-manifold edges) are not crossed
+        std::unordered_map<std::uint64_t, std::vector<int>> edge_tris;
+        auto key = [](int a, int b) {
+            if (a > b)
+                std::swap(a, b);
+            return (std::uint64_t(std::uint32_t(a)) << 32) | std::uint32_t(b);
+        };
+        for (int t = 0; t < nt; t++)
+            for (int k = 0; k < 3; k++)
+                edge_tris[key(tris[3 * size_t(t) + size_t(k)], tris[3 * size_t(t) + size_t(k + 1) % 3])].push_back(t);
+        std::vector<std::array<int, 3>> across(size_t(nt), {-1, -1, -1});
+        for (int t = 0; t < nt; t++)
+            for (int k = 0; k < 3; k++) {
+                const auto& ts = edge_tris[key(tris[3 * size_t(t) + size_t(k)], tris[3 * size_t(t) + size_t(k + 1) % 3])];
+                if (ts.size() == 2)
+                    across[size_t(t)][size_t(k)] = ts[0] == t ? ts[1] : ts[0];
+            }
+
+        // From each usable triangle, walk the surface out to one target
+        // length (between centroids) without crossing a crease: a step into
+        // a usable triangle whose normal differs from the last usable
+        // normal on the way by more than the feature angle. Unusable
+        // triangles are walked through but never compared. The limit is the
+        // distance to the nearest triangle whose normal has turned by more
+        // than the curvature angle.
+        std::vector<int> seen(size_t(nt), -1);
+        std::vector<std::pair<int, vec3d>> stack;  // triangle, last usable normal on the way
+        for (int t = 0; t < nt; t++) {
+            const vec3d& n0 = normal[size_t(t)];
+            if (n0.length_squared() == 0.0)
+                continue;
+            double nearest = target;
+            stack.assign(1, {t, n0});
+            seen[size_t(t)] = t;
+            while (!stack.empty()) {
+                const auto [s, last] = stack.back();
+                stack.pop_back();
+                for (int k = 0; k < 3; k++) {
+                    const int u = across[size_t(s)][size_t(k)];
+                    if (u < 0 || seen[size_t(u)] == t)
+                        continue;
+                    const double d = (centre[size_t(u)] - centre[size_t(t)]).length();
+                    if (d > nearest)
+                        continue;  // beyond the target, or a closer turn is known
+                    const vec3d& nu = normal[size_t(u)];
+                    const bool usable = nu.length_squared() > 0.0;
+                    if (usable && nu.dot(last) < crease)
+                        continue;
+                    seen[size_t(u)] = t;
+                    if (usable && nu.dot(n0) < cos_turn)
+                        nearest = d;  // farther triangles can't lower it
+                    stack.push_back({u, usable ? nu : last});
+                }
+            }
+            const double limit = std::max(target / max_ratio, nearest);
+            if (limit < target)
+                m_limits.push_back({centre[size_t(t)], reach[size_t(t)], limit});
+        }
+
+        // bucket the limits by the farthest they can reach below the target
+        m_cell = target;
+        for (size_t i = 0; i < m_limits.size(); i++) {
+            const limit& l = m_limits[i];
+            const double r = l.reach + (m_target - l.size) / kGradation;
+            m_max_radius = std::max(m_max_radius, r);
+            m_grid[cell_key(l.centre)].push_back(int(i));
+        }
+    }
+
+    double operator()(const vec3d& p) const {
+        if (m_limits.empty())
+            return m_target;
+        double size = m_target;
+        const int r = int(std::ceil(m_max_radius / m_cell));
+        const int cx = coord(p[0]), cy = coord(p[1]), cz = coord(p[2]);
+        for (int x = cx - r; x <= cx + r; x++)
+            for (int y = cy - r; y <= cy + r; y++)
+                for (int z = cz - r; z <= cz + r; z++) {
+                    auto it = m_grid.find(pack(x, y, z));
+                    if (it == m_grid.end())
+                        continue;
+                    for (int i : it->second) {
+                        const limit& l = m_limits[size_t(i)];
+                        const double d = std::max(0.0, (p - l.centre).length() - l.reach);
+                        size = std::min(size, l.size + kGradation * d);
+                    }
+                }
+        return size;
+    }
+
+private:
+    struct limit {
+        vec3d centre;
+        double reach;  // centroid to farthest corner
+        double size;
+    };
+    int coord(double v) const { return int(std::floor(v / m_cell)); }
+    static std::uint64_t pack(int x, int y, int z) {
+        return (std::uint64_t(std::uint32_t(x) & 0x1fffff) << 42) | (std::uint64_t(std::uint32_t(y) & 0x1fffff) << 21) |
+               std::uint64_t(std::uint32_t(z) & 0x1fffff);
+    }
+    std::uint64_t cell_key(const vec3d& p) const { return pack(coord(p[0]), coord(p[1]), coord(p[2])); }
+
+    double m_target = 1.0, m_cell = 1.0, m_max_radius = 0.0;
+    std::vector<limit> m_limits;
+    std::unordered_map<std::uint64_t, std::vector<int>> m_grid;
+};
+
+// The input's curvature as a tensor field (Cohen-Steiner and Morvan, 2003):
+// over a ball, the sum of beta(e) * |e| * e e^T for the input edges in it,
+// divided by the area of the input triangles in it, where beta(e) is the
+// signed angle between the normals of the edge's two triangles. For a unit
+// direction d in the tangent plane with normal n, the normal curvature along
+// d is q^T T q with q = n x d (the tensor's large eigenvectors point along
+// the directions of least curvature). Averaging over a ball keeps a coarse
+// input's facets, and single bad triangles, from dominating. Edges next to
+// a triangle with no reliable normal (an angle under 1 degree, or zero
+// area), feature creases and boundaries contribute nothing.
+class curvature_field {
+public:
+    struct tensor {
+        double xx = 0, xy = 0, xz = 0, yy = 0, yz = 0, zz = 0;
+        vec3d apply(const vec3d& v) const {
+            return vec3d(xx * v[0] + xy * v[1] + xz * v[2], xy * v[0] + yy * v[1] + yz * v[2],
+                         xz * v[0] + yz * v[1] + zz * v[2]);
+        }
+        double along(const vec3d& q) const { return q.dot(apply(q)); }
+    };
+
+    // crease: cosine of the feature angle
+    void build(const std::vector<vec3d>& verts, const std::vector<int>& tris, double crease) {
+        m_edges.clear();
+        m_tris.clear();
+        m_grid.clear();
+        const int nt = int(tris.size() / 3);
+        if (nt == 0)
+            return;
+        auto corner = [&](int t, int k) -> const vec3d& { return verts[size_t(tris[3 * size_t(t) + size_t(k % 3)])]; };
+        std::vector<vec3d> normal(static_cast<size_t>(nt));
+        std::vector<double> lengths;
+        for (int t = 0; t < nt; t++) {
+            const vec3d &a = corner(t, 0), &b = corner(t, 1), &c = corner(t, 2);
+            vec3d n = triangle_normal(a, b, c);
+            const double area = 0.5 * n.length();
+            if (min_triangle_angle(a, b, c) < 1.0 * pi / 180.0 || n.normalize() <= 0.0)
+                n = vec3d(0.0, 0.0, 0.0);
+            normal[size_t(t)] = n;
+            m_tris.push_back({(a + b + c) / 3.0, area});
+            for (int k = 0; k < 3; k++)
+                lengths.push_back((corner(t, k + 1) - corner(t, k)).length());
+        }
+        std::nth_element(lengths.begin(), lengths.begin() + long(lengths.size() / 2), lengths.end());
+        m_spacing = lengths[lengths.size() / 2];
+
+        // directed edge -> triangle and the corner opposite it
+        std::unordered_map<std::uint64_t, std::pair<int, int>> half;
+        auto key = [](int a, int b) { return (std::uint64_t(std::uint32_t(a)) << 32) | std::uint32_t(b); };
+        for (int t = 0; t < nt; t++)
+            for (int k = 0; k < 3; k++)
+                half[key(tris[3 * size_t(t) + size_t(k)], tris[3 * size_t(t) + size_t((k + 1) % 3)])] = {
+                    t, tris[3 * size_t(t) + size_t((k + 2) % 3)]};
+        for (const auto& [k, tv] : half) {
+            const int a = int(k >> 32), b = int(k & 0xffffffffu);
+            if (a > b)
+                continue;
+            auto twin = half.find(key(b, a));
+            if (twin == half.end())
+                continue;
+            const vec3d &n0 = normal[size_t(tv.first)], &n1 = normal[size_t(twin->second.first)];
+            if (n0.length_squared() == 0.0 || n1.length_squared() == 0.0)
+                continue;
+            const double c = std::clamp(n0.dot(n1), -1.0, 1.0);
+            if (c < crease)
+                continue;
+            // convex if the far corner of the other triangle is below this one
+            const vec3d& pa = verts[size_t(a)];
+            const double sign = n0.dot(verts[size_t(twin->second.second)] - pa) > 0.0 ? -1.0 : 1.0;
+            vec3d e = verts[size_t(b)] - pa;
+            const double len = e.normalize();
+            if (len <= 0.0)
+                continue;
+            const double w = sign * std::acos(c) * len;
+            tensor t;
+            t.xx = w * e[0] * e[0], t.xy = w * e[0] * e[1], t.xz = w * e[0] * e[2];
+            t.yy = w * e[1] * e[1], t.yz = w * e[1] * e[2], t.zz = w * e[2] * e[2];
+            m_edges.push_back({(pa + verts[size_t(b)]) * 0.5, t});
+        }
+
+        m_cell = std::max(2.0 * m_spacing, 1e-300);
+        for (size_t i = 0; i < m_tris.size(); i++)
+            m_grid[cell_key(m_tris[i].centre)].tris.push_back(int(i));
+        for (size_t i = 0; i < m_edges.size(); i++)
+            m_grid[cell_key(m_edges[i].mid)].edges.push_back(int(i));
+    }
+
+    // the tensor averaged over the ball of radius r around p, widened to
+    // take in at least a couple of input edges; zero if there is no input
+    tensor at(const vec3d& p, double r) const {
+        tensor sum;
+        if (m_tris.empty())
+            return sum;
+        r = std::max(r, 2.0 * m_spacing);
+        double area = 0.0;
+        const int reach = int(std::ceil(r / m_cell));
+        const int cx = coord(p[0]), cy = coord(p[1]), cz = coord(p[2]);
+        for (int x = cx - reach; x <= cx + reach; x++)
+            for (int y = cy - reach; y <= cy + reach; y++)
+                for (int z = cz - reach; z <= cz + reach; z++) {
+                    auto it = m_grid.find(pack(x, y, z));
+                    if (it == m_grid.end())
+                        continue;
+                    for (int i : it->second.tris)
+                        if ((m_tris[size_t(i)].centre - p).length_squared() <= r * r)
+                            area += m_tris[size_t(i)].area;
+                    for (int i : it->second.edges) {
+                        const edge_term& e = m_edges[size_t(i)];
+                        if ((e.mid - p).length_squared() > r * r)
+                            continue;
+                        sum.xx += e.t.xx, sum.xy += e.t.xy, sum.xz += e.t.xz;
+                        sum.yy += e.t.yy, sum.yz += e.t.yz, sum.zz += e.t.zz;
+                    }
+                }
+        if (area > 0.0) {
+            const double s = 1.0 / area;
+            sum.xx *= s, sum.xy *= s, sum.xz *= s, sum.yy *= s, sum.yz *= s, sum.zz *= s;
+        }
+        return sum;
+    }
+
+private:
+    struct edge_term {
+        vec3d mid;
+        tensor t;
+    };
+    struct tri_term {
+        vec3d centre;
+        double area;
+    };
+    struct cell {
+        std::vector<int> tris, edges;
+    };
+    int coord(double v) const { return int(std::floor(v / m_cell)); }
+    static std::uint64_t pack(int x, int y, int z) {
+        return (std::uint64_t(std::uint32_t(x) & 0x1fffff) << 42) | (std::uint64_t(std::uint32_t(y) & 0x1fffff) << 21) |
+               std::uint64_t(std::uint32_t(z) & 0x1fffff);
+    }
+    std::uint64_t cell_key(const vec3d& p) const { return pack(coord(p[0]), coord(p[1]), coord(p[2])); }
+
+    double m_spacing = 1.0, m_cell = 1.0;
+    std::vector<edge_term> m_edges;
+    std::vector<tri_term> m_tris;
+    std::unordered_map<std::uint64_t, cell> m_grid;
+};
+
+// The user's feature edits in the remesher's own vertex numbering (after
+// preprocessing): pairs of vertex indices.
+struct feature_edits {
+    std::vector<int> added, removed;
+};
+
 class remesher {
 public:
-    remesher(const remesher_options& opts, const std::vector<double>& coords, const std::vector<int>& tris)
+    // features_only: set up just enough to find the input's features (no
+    // projection, sizing or curvature data); run() must not be called
+    remesher(const remesher_options& opts, const std::vector<double>& coords, const std::vector<int>& tris,
+             const feature_edits& edits, bool features_only = false)
         : m_opts(opts),
+          m_features_only(features_only),
           m_feature_threshold(std::cos(opts.feature_angle * pi / 180.0)),
           // never stricter than the feature test itself
           m_coplanar_threshold(std::cos(std::min(kCoplanarAngle, opts.feature_angle * pi / 180.0))),
           m_angle_flip_threshold(std::cos(kAngleFlipFraction * opts.feature_angle * pi / 180.0)),
           m_closest_point_search_radius(2.0 * opts.target_edge_length) {
         build_mesh(coords, tris);
-        label_features();
+        label_features(edits);
         build_feature_lines();
     }
 
@@ -278,8 +606,6 @@ public:
             update_edges();
             if (m_opts.collapse_valence5_pairs)
                 collapse_valence5_pairs();
-            smooth();
-            smooth();
             if (m_opts.flip_for_angles)
                 flip_for_angles();
             // last, so the angle flips don't undo it within the iteration
@@ -293,17 +619,40 @@ public:
             if (m_opts.remove_valence3)
                 for (int pass = 0; pass < 10 && remove_valence3_vertices() > 0; pass++) {
                 }
+            if (m_opts.align_diagonals)
+                align_diagonals();
+            // last, so every vertex the connectivity passes above added or
+            // reconnected is relaxed before the next iteration (and output)
+            smooth();
+            smooth();
         }
     }
 
-    void get_mesh(std::vector<double>& coords, std::vector<int>& tris) const {
-        m_mesh.get_mesh(coords, tris);
+    void get_mesh(std::vector<double>& coords, std::vector<int>& tris, std::vector<int>* features = nullptr) const {
+        m_mesh.get_mesh(coords, tris, features);
+    }
+
+    // the feature edges, as pairs of vertex ids (before run(), these are
+    // indices into the coords given to the constructor), each once
+    std::vector<std::pair<int, int>> feature_edges() const {
+        std::vector<std::pair<int, int>> out;
+        for (auto& kv : m_mesh.triangles()) {
+            const triangle* t = kv.second;
+            for (int i = 0; i < 3; i++) {
+                const vertex* a = t->vtx(i);
+                const vertex* b = t->vtx((i + 1) % 3);
+                if (m_mesh.edge_is_feature(a, b) && (a->id() < b->id() || !m_mesh.tri_for_edge(b, a)))
+                    out.emplace_back(a->id(), b->id());
+            }
+        }
+        return out;
     }
 
 private:
-    // Sizing field; uniform for now.
-    double target_size(const vec3d& /*pos*/) const {
-        return m_opts.target_edge_length;
+    // target edge length at pos: uniform, or smaller where the input curves
+    // sharply (see sizing_field)
+    double target_size(const vec3d& pos) const {
+        return m_sizing(pos);
     }
 
     // Closest point on the input to p, for a point near vertex `from`
@@ -362,7 +711,13 @@ private:
                 throw std::invalid_argument("remesh: triangle references a vertex index out of range");
         }
 
-        m_proj.initialize(vtxpos, tris);
+        if (!m_features_only) {
+            m_proj.initialize(vtxpos, tris);
+            m_curvature.build(vtxpos, tris, m_feature_threshold);
+        }
+        // feature detection uses the local target size too
+        m_sizing.build(vtxpos, tris, m_opts.target_edge_length, m_opts.curvature_angle * pi / 180.0,
+                       m_feature_threshold, m_opts.max_refinement);
         m_surface.build(vtxpos, tris);
         for (int i = 0; i < nverts; i++) {
             const int t = m_surface.triangle_of_vertex(i);
@@ -376,8 +731,26 @@ private:
     }
 
     // Marks boundary edges, and edges whose dihedral angle exceeds the
-    // feature threshold, as features.
-    void label_features() {
+    // feature threshold, as features, except creases on thin triangles that
+    // the output cannot resolve and short crease fragments (see
+    // remesher_options::feature_strip_width and min_feature_length). The
+    // user's edits override that: removed edges are never creases, added
+    // ones always are, and the filters leave them alone.
+    void label_features(const feature_edits& edits) {
+        using key = std::pair<int, int>;
+        auto key_of = [](int a, int b) { return key(std::min(a, b), std::max(a, b)); };
+        std::set<key> removed, forced;
+        for (size_t i = 0; i + 1 < edits.removed.size(); i += 2)
+            removed.insert(key_of(edits.removed[i], edits.removed[i + 1]));
+        for (size_t i = 0; i + 1 < edits.added.size(); i += 2)
+            forced.insert(key_of(edits.added[i], edits.added[i + 1]));
+
+        struct crease {
+            vertex *a, *b;
+            triangle *t, *n;  // t holds a->b, n holds b->a
+            double cos;       // cosine of the dihedral angle
+        };
+        std::vector<crease> creases;
         for (auto& kv : m_mesh.triangles()) {
             triangle* t = kv.second;
             for (int i = 0; i < 3; i++) {
@@ -388,14 +761,399 @@ private:
                     m_mesh.mark_as_feature(a, b);
                     continue;
                 }
-                vec3d n1 = t->normal();
-                vec3d n2 = n->normal();
-                n1.normalize();
-                n2.normalize();
-                if (n1.dot(n2) < m_feature_threshold)
-                    m_mesh.mark_as_feature(a, b);
+                if (a->id() > b->id())
+                    continue;  // each interior edge once
+                if (removed.count(key_of(a->id(), b->id())) || forced.count(key_of(a->id(), b->id())))
+                    continue;  // decided by the user
+                const double c = unit_normal(t).dot(unit_normal(n));
+                if (c < m_feature_threshold)
+                    creases.push_back({a, b, t, n, c});
             }
         }
+
+        std::vector<char> keep(creases.size());
+        std::vector<std::pair<vec3d, vec3d>> sides(creases.size());
+        for (size_t i = 0; i < creases.size(); i++) {
+            const crease& e = creases[i];
+            sides[i] = {unit_normal(e.t), unit_normal(e.n)};
+            keep[i] = keep_crease(e.a, e.b, e.t, e.n, e.cos, sides[i].first, sides[i].second);
+        }
+
+        // A closed loop of creases with no junction or line end on it (the
+        // rim of a hole, say) is kept or dropped whole, by the majority of
+        // its length: where it is about w from another line, tiny
+        // differences can split the per-edge decisions, and the pieces
+        // left would be worse than either.
+        {
+            std::map<int, std::vector<size_t>> at;  // vertex id -> creases
+            for (size_t i = 0; i < creases.size(); i++) {
+                at[creases[i].a->id()].push_back(i);
+                at[creases[i].b->id()].push_back(i);
+            }
+            std::vector<char> seen(creases.size(), 0);
+            for (size_t first = 0; first < creases.size(); first++) {
+                if (seen[first])
+                    continue;
+                std::vector<size_t> loop = {first};
+                seen[first] = 1;
+                const vertex* start = creases[first].a;
+                const vertex* cur = creases[first].b;
+                size_t prev = first;
+                bool closed = false;
+                while (true) {
+                    if (cur == start) {
+                        closed = true;
+                        break;
+                    }
+                    const std::vector<size_t>& here = at[cur->id()];
+                    if (here.size() != 2 || boundary_degree(cur) != 0)
+                        break;
+                    const size_t next = here[0] == prev ? here[1] : here[0];
+                    if (seen[next])
+                        break;
+                    seen[next] = 1;
+                    loop.push_back(next);
+                    cur = creases[next].a == cur ? creases[next].b : creases[next].a;
+                    prev = next;
+                }
+                if (!closed || at[start->id()].size() != 2 || boundary_degree(start) != 0)
+                    continue;
+                double kept_length = 0.0, length = 0.0;
+                for (size_t i : loop) {
+                    const double l = (creases[i].b->pos() - creases[i].a->pos()).length();
+                    length += l;
+                    kept_length += keep[i] ? l : 0.0;
+                }
+                const bool whole = 2.0 * kept_length >= length;
+                for (size_t i : loop) {
+                    if (whole && !keep[i])
+                        sides[i] = {unit_normal(creases[i].t), unit_normal(creases[i].n)};
+                    keep[i] = whole;
+                }
+            }
+        }
+
+        std::vector<std::pair<vertex*, vertex*>> kept;
+        for (size_t i = 0; i < creases.size(); i++) {
+            if (!keep[i])
+                continue;
+            kept.emplace_back(creases[i].a, creases[i].b);
+            m_crease_normals[{creases[i].a->id(), creases[i].b->id()}] = sides[i];
+        }
+        // the user's additions: interior edges of the mesh
+        for (const key& k : forced) {
+            vertex* a = m_mesh.find_vertex(k.first);
+            vertex* b = m_mesh.find_vertex(k.second);
+            if (a && b && m_mesh.tri_for_edge(a, b) && m_mesh.tri_for_edge(b, a))
+                kept.emplace_back(a, b);
+        }
+        if (m_opts.min_feature_length > 0.0)
+            drop_short_creases(kept, forced);
+        for (auto& e : kept)
+            m_mesh.mark_as_feature(e.first, e.second);
+    }
+
+    // the number of boundary edges at v, each found in its only triangle
+    int boundary_degree(const vertex* v) const {
+        int d = 0;
+        for (const triangle* t : v->triangles()) {
+            const vertex* u = t->next(v);  // t holds v->u and p->v
+            const vertex* p = t->next(u);
+            d += m_mesh.tri_for_edge(u, v) ? 0 : 1;
+            d += m_mesh.tri_for_edge(v, p) ? 0 : 1;
+        }
+        return d;
+    }
+
+    static vec3d unit_normal(const triangle* t) {
+        vec3d n = t->normal();
+        n.normalize();
+        return n;
+    }
+
+    // the triangle across edge (x, y) of t, or nullptr on a boundary
+    triangle* across(const triangle* t, const vertex* x, const vertex* y) const {
+        return t->next(x) == y ? m_mesh.tri_for_edge(y, x) : m_mesh.tri_for_edge(x, y);
+    }
+
+    // Unit vector in the plane of a triangle, perpendicular to its edge
+    // (u, v) and pointing towards its third vertex o; zero if the triangle
+    // has no area.
+    static vec3d inward(const vertex* u, const vertex* v, const vertex* o) {
+        vec3d e = v->pos() - u->pos();
+        if (e.normalize() <= 0.0)
+            return vec3d(0.0, 0.0, 0.0);
+        vec3d m = o->pos() - u->pos();
+        m = m - e * m.dot(e);
+        if (m.normalize() <= 0.0)
+            return vec3d(0.0, 0.0, 0.0);
+        return m;
+    }
+
+    // The surface on one side of crease (a, b), found by walking a
+    // straight line across the surface (unfolded over each edge crossed)
+    // from the point at fraction f along the crease, perpendicular to it,
+    // into triangle t, for a distance w. A triangle with no area has no width, so the walk
+    // crosses it through its longest other edge without moving.
+    struct strip_side {
+        vec3d normal;            // of the triangle the walk ends in
+        bool boundary = false;   // the walk ran into a boundary
+        // the sharpest edge crossed: its dihedral cosine and (min, max) ids
+        double min_cos = 2.0;
+        std::pair<int, int> min_key{-1, -1};
+        vec3d start_dir;  // the direction the walk set off in
+    };
+    strip_side walk_across(const triangle* t, const vertex* a, const vertex* b, double f, double w) const {
+        constexpr int kMaxSteps = 64;
+        // a triangle the line crosses in less than this fraction of w does
+        // not end the walk, so the normal used is never a sliver's
+        constexpr double kMinChord = 0.1;
+        strip_side s;
+        const vertex *x = a, *y = b;  // the edge of t the walk entered by
+        vec3d p = a->pos() + (b->pos() - a->pos()) * f;
+        vec3d d = inward(x, y, t->other(x, y));
+        s.start_dir = d;
+        double travelled = 0.0;
+        for (int step = 0; step < kMaxSteps; step++) {
+            const vertex* z = t->other(x, y);
+            // where the line leaves t: through (x, z) or (z, y)
+            const vertex *eu = nullptr, *ev = nullptr;
+            double chord = std::numeric_limits<double>::infinity();
+            const vertex* edges[2][3] = {{x, z, y}, {z, y, x}};  // edge, opposite vertex
+            for (auto& e : edges) {
+                const vec3d m = inward(e[0], e[1], e[2]);
+                const double rate = -d.dot(m);
+                if (rate <= 0.0)
+                    continue;
+                const double dist = std::max(0.0, (p - e[0]->pos()).dot(m));
+                if (dist / rate < chord) {
+                    chord = dist / rate;
+                    eu = e[0];
+                    ev = e[1];
+                }
+            }
+            if (!eu) {  // no area: leave through the longer other edge
+                const bool xz = (z->pos() - x->pos()).length_squared() >= (z->pos() - y->pos()).length_squared();
+                eu = xz ? x : z;
+                ev = xz ? z : y;
+                chord = 0.0;
+            }
+            if (travelled + chord >= w && chord >= kMinChord * w)
+                break;
+            const triangle* next = across(t, eu, ev);
+            if (!next) {
+                s.boundary = true;
+                return s;
+            }
+            if (travelled + chord >= 2.0 * w)
+                break;  // past w with only slivers; stop in the last one
+            const double c = unit_normal(t).dot(unit_normal(next));
+            const std::pair<int, int> key(std::min(eu->id(), ev->id()), std::max(eu->id(), ev->id()));
+            if (std::make_pair(c, key) < std::make_pair(s.min_cos, s.min_key)) {
+                s.min_cos = c;
+                s.min_key = key;
+            }
+            // move to the exit edge and carry the direction over it
+            vec3d e = ev->pos() - eu->pos();
+            if (std::isfinite(chord) && chord > 0.0) {
+                p = p + d * chord;
+            } else if (e.length_squared() > 0.0) {
+                const double r = std::clamp((p - eu->pos()).dot(e) / e.length_squared(), 0.0, 1.0);
+                p = eu->pos() + e * r;
+            }
+            travelled += chord;
+            e.normalize();
+            const vec3d m = inward(eu, ev, next->other(eu, ev));
+            if (m.length_squared() > 0.0) {
+                const double along = d.dot(e);
+                d = e * along + m * std::sqrt(std::max(0.0, 1.0 - along * along));
+            }
+            t = next;
+            x = eu;
+            y = ev;
+        }
+        s.normal = unit_normal(t);
+        return s;
+    }
+
+    // Whether candidate crease (a, b), between triangles t and n with
+    // dihedral cosine c, stays a feature (see feature_strip_width). If so,
+    // nt and nn are set to the normals of the surface on either side.
+    //
+    // The surface w across the crease on either side decides: if it turns
+    // by less than the feature angle, the crease is a fold too narrow for
+    // the output (often made by a needle, sliver or cap) and is dropped.
+    // Otherwise the crease is kept only if it is the sharpest edge crossed
+    // on the way, so two creases closer than w become one line. Lines are
+    // only too close if they are so along the whole crease: it is tested
+    // from points near both ends and the middle, and kept if any passes
+    // (two lines that meet at a shallow angle are close only near where
+    // they meet).
+    bool keep_crease(const vertex* a, const vertex* b, const triangle* t, const triangle* n, double c,
+                     vec3d& nt, vec3d& nn) const {
+        if (!(m_opts.feature_strip_width > 0.0))
+            return true;
+        const double w = m_opts.feature_strip_width * target_size((a->pos() + b->pos()) * 0.5);
+        const std::pair<int, int> key(std::min(a->id(), b->id()), std::max(a->id(), b->id()));
+        for (double f : {0.5, 0.1, 0.9}) {
+            const strip_side st = walk_across(t, a, b, f, w), sn = walk_across(n, a, b, f, w);
+            // a crease within w of a boundary: the boundary is the line kept
+            if (st.boundary || sn.boundary)
+                continue;
+            if (st.normal.dot(sn.normal) >= m_feature_threshold)
+                continue;
+            if (sharpest(c, key, st) && sharpest(c, key, sn)) {
+                nt = st.normal;
+                nn = sn.normal;
+                return true;
+            }
+        }
+        return false;
+    }
+
+    // Whether a crease with dihedral cosine c and vertex ids key is sharper
+    // than the sharpest edge its walk s crossed. Equally sharp creases are
+    // common (a narrow face between two right angles); the tie goes by the
+    // direction from one to the other against a fixed direction, so along a
+    // strip the same side wins every time instead of alternating.
+    static bool sharpest(double c, const std::pair<int, int>& key, const strip_side& s) {
+        constexpr double kTie = 1e-6;
+        if (c < s.min_cos - kTie)
+            return true;
+        if (c > s.min_cos + kTie)
+            return false;
+        const double side = s.start_dir.dot(vec3d(0.5773502691896258, 0.5773502691896258, 0.5773502691896258) +
+                                            vec3d(0.0001, 0.00037, -0.00023));
+        if (std::abs(side) > kTie)
+            return side < 0.0;
+        return key < s.min_key;
+    }
+
+    // Removes from creases (edges as vertex pairs; boundaries are not in it)
+    // what is shorter than min_feature_length times the local target: whole
+    // groups of connected creases that touch no boundary and fit in a box
+    // with a diagonal that short (a small bump, a tiny loop), and chains that end in a free end or close on themselves
+    // without meeting another feature. Removing a spur can turn a junction
+    // into a free end or a chain point, so this repeats until nothing
+    // changes.
+    // Edges in keep (vertex id pairs, smaller first) are never removed, nor
+    // is any chain or group that contains one.
+    void drop_short_creases(std::vector<std::pair<vertex*, vertex*>>& creases,
+                            const std::set<std::pair<int, int>>& keep) const {
+        using key = std::pair<int, int>;
+        auto edge_key = [](const vertex* a, const vertex* b) {
+            return key(std::min(a->id(), b->id()), std::max(a->id(), b->id()));
+        };
+        std::set<key> alive;
+        std::map<int, std::vector<vertex*>> nbrs;  // along crease edges
+        for (auto& e : creases) {
+            alive.insert(edge_key(e.first, e.second));
+            nbrs[e.first->id()].push_back(e.second);
+            nbrs[e.second->id()].push_back(e.first);
+        }
+        // the number of feature edges (creases still alive, and boundaries) at v
+        auto degree = [&](const vertex* v) {
+            int d = boundary_degree(v);
+            for (const vertex* u : nbrs[v->id()])
+                d += alive.count(edge_key(v, u)) ? 1 : 0;
+            return d;
+        };
+        auto next_alive = [&](const vertex* v, const vertex* prev) -> vertex* {
+            for (vertex* u : nbrs[v->id()])
+                if (u != prev && alive.count(edge_key(v, u)))
+                    return u;
+            return nullptr;
+        };
+
+        // connected groups, by size
+        {
+            std::set<int> visited;
+            for (auto& kv : nbrs) {
+                if (visited.count(kv.first))
+                    continue;
+                std::vector<int> stack = {kv.first}, members;
+                visited.insert(kv.first);
+                vec3d lo = m_mesh.find_vertex(kv.first)->pos(), hi = lo;
+                bool touches_boundary = false;
+                while (!stack.empty()) {
+                    const int id = stack.back();
+                    stack.pop_back();
+                    members.push_back(id);
+                    const vertex* v = m_mesh.find_vertex(id);
+                    touches_boundary |= boundary_degree(v) > 0;
+                    for (int k = 0; k < 3; k++) {
+                        lo[k] = std::min(lo[k], v->pos()[k]);
+                        hi[k] = std::max(hi[k], v->pos()[k]);
+                    }
+                    for (const vertex* u : nbrs[id])
+                        if (visited.insert(u->id()).second)
+                            stack.push_back(u->id());
+                }
+                bool kept_by_user = false;
+                for (int id : members)
+                    for (const vertex* u : nbrs[id])
+                        kept_by_user |= keep.count(edge_key(m_mesh.find_vertex(id), u)) > 0;
+                if (touches_boundary || kept_by_user ||
+                    (hi - lo).length() >= m_opts.min_feature_length * target_size(m_mesh.find_vertex(kv.first)->pos()))
+                    continue;
+                for (int id : members)
+                    for (const vertex* u : nbrs[id])
+                        alive.erase(edge_key(m_mesh.find_vertex(id), u));
+            }
+        }
+
+        for (int pass = 0; pass < 100; pass++) {
+            bool changed = false;
+            for (auto& kv : nbrs) {
+                vertex* start = m_mesh.find_vertex(kv.first);
+                // a free end starts a spur; a chain point may be on a loop
+                const int d0 = degree(start);
+                if (d0 != 1 && d0 != 2)
+                    continue;
+                vertex* first = next_alive(start, nullptr);
+                if (!first)
+                    continue;
+                std::vector<key> chain = {edge_key(start, first)};
+                double length = (first->pos() - start->pos()).length();
+                vertex *prev = start, *cur = first;
+                bool closed = false;
+                while (true) {
+                    if (cur == start) {
+                        closed = true;
+                        break;
+                    }
+                    const int d = degree(cur);
+                    if (d != 2)
+                        break;
+                    vertex* next = next_alive(cur, prev);
+                    if (!next)
+                        break;  // continues along a boundary
+                    chain.push_back(edge_key(cur, next));
+                    length += (next->pos() - cur->pos()).length();
+                    prev = cur;
+                    cur = next;
+                }
+                // from a chain point only a whole loop counts: a walk in one
+                // direction would measure part of a longer line
+                if (d0 == 2 && !closed)
+                    continue;
+                if (length >= m_opts.min_feature_length * target_size(start->pos()))
+                    continue;
+                if (std::any_of(chain.begin(), chain.end(), [&](const key& k) { return keep.count(k) > 0; }))
+                    continue;
+                for (const key& k : chain)
+                    alive.erase(k);
+                changed = true;
+            }
+            if (!changed)
+                break;
+        }
+
+        std::vector<std::pair<vertex*, vertex*>> out;
+        for (auto& e : creases)
+            if (alive.count(edge_key(e.first, e.second)))
+                out.push_back(e);
+        creases.swap(out);
     }
 
     // Records the feature edges found by label_features() as the reference
@@ -414,8 +1172,20 @@ private:
                 vec3d n0 = t->normal(), n1(0.0, 0.0, 0.0);
                 n0.normalize();
                 if (twin) {
-                    n1 = twin->normal();
-                    n1.normalize();
+                    // a crease's sides as label_features() judged them,
+                    // past any thin triangles, whose normals mean little
+                    auto it = m_crease_normals.find({a->id(), b->id()});
+                    auto rev = m_crease_normals.find({b->id(), a->id()});
+                    if (it != m_crease_normals.end()) {
+                        n0 = it->second.first;
+                        n1 = it->second.second;
+                    } else if (rev != m_crease_normals.end()) {
+                        n0 = rev->second.second;
+                        n1 = rev->second.first;
+                    } else {
+                        n1 = twin->normal();
+                        n1.normalize();
+                    }
                 }
                 segments.push_back({a->pos(), b->pos(), n0, n1});
             }
@@ -544,8 +1314,19 @@ private:
         return true;
     }
 
+    // Weight of triangle t (area-weighted, centroid c) in a smoothing
+    // average: its area relative to the target area there, so smoothing
+    // evens out triangle sizes relative to the sizing field rather than
+    // making them all the same size, which would fight a curvature-adapted
+    // field (splits and collapses undoing smoothing every iteration).
+    double smoothing_weight(const triangle* t, const vec3d& c) const {
+        const double ts = target_size(c);
+        return t->normal().length() / (ts * ts);
+    }
+
     // Tangential smoothing: moves each non-feature vertex towards the
-    // area-weighted average of the centroids of its adjacent triangles,
+    // weighted average (see smoothing_weight) of the centroids of its
+    // adjacent triangles,
     // but only within its tangent plane, then projects it back onto the
     // input surface. Dropping the normal component keeps vertices from
     // being pulled off the surface (and the projection from having to
@@ -562,9 +1343,10 @@ private:
             vec3d normal(0.0, 0.0, 0.0);
             double wgt = 0.0;
             for (triangle* t : v->triangles()) {
-                const vec3d n = t->normal();  // length is twice the area
-                const double w = n.length();
-                target += w * (t->vtx(0)->pos() + t->vtx(1)->pos() + t->vtx(2)->pos()) / 3.0;
+                const vec3d n = t->normal();
+                const vec3d c = (t->vtx(0)->pos() + t->vtx(1)->pos() + t->vtx(2)->pos()) / 3.0;
+                const double w = smoothing_weight(t, c);
+                target += w * c;
                 normal += n;
                 wgt += w;
             }
@@ -597,12 +1379,20 @@ private:
         }
     }
 
-    // Moves a feature vertex towards the midpoint of its two feature
-    // neighbours, along the feature line only, then snaps it back onto the
-    // input's feature lines. This evens out the spacing along features
-    // without changing their shape. Feature-features (line ends,
-    // junctions and sharp bends) stay fixed, as does any vertex whose move would flip a triangle, create a
-    // degenerate one, or land on another vertex.
+    // Slides a feature vertex along its feature line, then snaps it back
+    // onto the input's feature lines, without changing the line's shape.
+    // Two targets are tried: the midpoint of its two feature neighbours,
+    // which evens out spacing along the line, and the weighted centroid
+    // of its triangles (the interior vertices' target), which also responds
+    // to the triangles beside the line, e.g. across a narrow strip between
+    // two parallel features. Neither is right everywhere: the centroid of a
+    // fan of large triangles drags the vertices of a finely spaced line (a
+    // small hole rim kept at min_loop_vertices) together, and the midpoint
+    // leaves the two sides of a strip out of step. The vertex goes to
+    // whichever gives its triangles the larger smallest angle.
+    // Feature-features (line ends, junctions and sharp bends) stay fixed, as
+    // does any vertex whose move would flip a triangle, create a degenerate
+    // one, or land on another vertex.
     void slide_along_feature(vertex* v) {
         if (is_feature_feature(v))
             return;
@@ -613,8 +1403,15 @@ private:
         vec3d tangent = n[1]->pos() - n[0]->pos();
         if (tangent.normalize() <= 0.0)
             return;
-        const vec3d target = (n[0]->pos() + n[1]->pos()) * 0.5;
-        const vec3d moved = v->pos() + tangent * tangent.dot(target - v->pos());
+        vec3d centroid(0.0, 0.0, 0.0);
+        double wgt = 0.0;
+        for (triangle* t : v->triangles()) {
+            const vec3d c = (t->vtx(0)->pos() + t->vtx(1)->pos() + t->vtx(2)->pos()) / 3.0;
+            const double w = smoothing_weight(t, c);
+            centroid += w * c;
+            wgt += w;
+        }
+        const vec3d midpoint = (n[0]->pos() + n[1]->pos()) * 0.5;
 
         // stay on the stretch of feature line between the two neighbours
         const double reach = 0.5 * std::min((n[0]->pos() - v->pos()).length(), (n[1]->pos() - v->pos()).length());
@@ -623,12 +1420,32 @@ private:
         const triangle* s1 = m_mesh.tri_for_edge(n[1], v);
         const vec3d r0 = s0 ? s0->normal() : vec3d(0.0, 0.0, 0.0);
         const vec3d r1 = s1 ? s1->normal() : vec3d(0.0, 0.0, 0.0);
-        vec3d p;
-        if (!m_feature_lines.closest(moved, reach, r0, r1, p))
-            return;
-        if (move_is_safe(v, p)) {
+
+        bool found = false;
+        vec3d best;
+        double best_quality = -1.0;
+        for (int k = 0; k < 2; k++) {
+            if (k == 1 && wgt <= 0.0)
+                break;
+            const vec3d target = k == 0 ? midpoint : centroid / wgt;
+            const vec3d moved = v->pos() + tangent * tangent.dot(target - v->pos());
+            vec3d p;
+            if (!m_feature_lines.closest(moved, reach, r0, r1, p) || !move_is_safe(v, p))
+                continue;
+            double quality = pi;
+            for (const triangle* t : v->triangles()) {
+                const vertex* b = t->next(v);
+                quality = std::min(quality, min_triangle_angle(p, b->pos(), t->next(b)->pos()));
+            }
+            if (quality > best_quality) {
+                best_quality = quality;
+                best = p;
+                found = true;
+            }
+        }
+        if (found) {
             const vec3d was = v->pos();
-            v->pos() = p;
+            v->pos() = best;
             set_home(v, home(v), was);
         }
     }
@@ -703,10 +1520,10 @@ private:
             const double len_sq = (a->pos() - b->pos()).length_squared();
             const double ts = target_size((a->pos() + b->pos()) / 2.0);
 
-            if (len_sq > (2.0 * ts) * (2.0 * ts) && try_split(a, b, t0, t1))
+            if (len_sq > (kSplitRatio * ts) * (kSplitRatio * ts) && try_split(a, b, t0, t1))
                 continue;
 
-            if (len_sq < (0.5 * ts) * (0.5 * ts))
+            if (len_sq < (kCollapseRatio * ts) * (kCollapseRatio * ts))
                 try_collapse(a, b);
         }
     }
@@ -1150,6 +1967,58 @@ private:
     // is reached). A flip is skipped if it would fold the surface or push
     // any edge of the quad past the feature angle: flips may tidy the
     // triangulation but never create a crease.
+    // Flips every non-feature edge whose quad's other diagonal follows the
+    // input's curvature clearly better (see kAlignTolerance), unless that
+    // would fold the surface, create a feature edge or leave a triangle with
+    // an angle below remesher_options::align_min_angle that neither old
+    // triangle had.
+    // Smoothing, collapses and vertex removal can all leave diagonals across
+    // the curvature; this runs last in each iteration.
+    void align_diagonals() {
+        for (int pass = 0; pass < 3; pass++) {
+            std::vector<edge> edge_list;
+            for (auto& kv : m_mesh.triangles()) {
+                triangle* tri = kv.second;
+                for (int j = 0; j < 3; j++) {
+                    const int id0 = tri->vtx(j)->id();
+                    const int id1 = tri->vtx((j + 1) % 3)->id();
+                    if (id0 < id1)
+                        edge_list.push_back(edge(id0, id1));
+                }
+            }
+            int flips = 0;
+            for (const edge& e : edge_list) {
+                vertex* a = m_mesh.find_vertex(e.first);
+                vertex* b = m_mesh.find_vertex(e.second);
+                if (a && b && try_align_flip(a, b))
+                    flips++;
+            }
+            if (flips == 0)
+                break;
+        }
+    }
+
+    bool try_align_flip(vertex* a, vertex* b) {
+        if (m_mesh.edge_is_feature(a, b))
+            return false;
+        triangle* t0 = m_mesh.tri_for_edge(a, b);
+        triangle* t1 = m_mesh.tri_for_edge(b, a);
+        if (!t0 || !t1)
+            return false;
+        vertex* c = t0->other(a, b);
+        vertex* d = t1->other(a, b);
+        if (c == d || m_mesh.tri_for_edge(c, d) || m_mesh.tri_for_edge(d, c))
+            return false;
+        const vec3d &pa = a->pos(), &pb = b->pos(), &pc = c->pos(), &pd = d->pos();
+        const double old_min = std::min(min_triangle_angle(pa, pb, pc), min_triangle_angle(pb, pa, pd));
+        const double new_min = std::min(min_triangle_angle(pa, pd, pc), min_triangle_angle(pb, pc, pd));
+        if (new_min < std::min(m_opts.align_min_angle * pi / 180.0, old_min))
+            return false;
+        if (!(alignment_gain(a, b, c, d) > kAlignTolerance) || !flip_keeps_shape(a, b, c, d))
+            return false;
+        return flip_edge(a, b);
+    }
+
     void flip_for_angles() {
         for (int pass = 0; pass < 10; pass++) {
             std::vector<edge> edge_list;
@@ -1204,7 +2073,9 @@ private:
         if (!(after > before + kMinFlipGain))
             return false;
 
-        if (!flip_keeps_shape(a, b, c, d))
+        // angle flips repair thin triangles, so they aren't held to the
+        // alignment test; the alignment pass runs after them
+        if (!flip_keeps_shape(a, b, c, d, false))
             return false;
         return update_mesh_guarded({t0, t1}, {a, d, c, b, c, d});
     }
@@ -1217,11 +2088,49 @@ private:
         return n0.dot(n1) >= m_angle_flip_threshold;
     }
 
+    // How much better diagonal (c,d) follows the input's curvature than
+    // (a,b), in the quad of triangles (a,b,c) and (b,a,d): the curvature
+    // along (a,b) minus that along (c,d) (absolute normal curvatures), as a
+    // fraction of the largest curvature in the quad's tangent plane.
+    // Positive means (c,d) runs more along the direction of least curvature.
+    // 0 where the surface turns by under kAlignFlatAngle across the quad.
+    double alignment_gain(const vertex* a, const vertex* b, const vertex* c, const vertex* d) const {
+        const vec3d &pa = a->pos(), &pb = b->pos(), &pc = c->pos(), &pd = d->pos();
+        vec3d n = triangle_normal(pa, pb, pc) + triangle_normal(pb, pa, pd);
+        if (n.normalize() <= 0.0)
+            return 0.0;
+        vec3d ab = pb - pa, cd = pd - pc;
+        const double lab = ab.normalize(), lcd = cd.normalize();
+        if (lab <= 0.0 || lcd <= 0.0)
+            return 0.0;
+        const double size = std::max(lab, lcd);
+        const curvature_field::tensor t = m_curvature.at((pa + pb + pc + pd) * 0.25, size);
+        // largest curvature in the tangent plane, from the 2x2 restriction
+        vec3d u = ab - n * n.dot(ab);
+        if (u.normalize() <= 0.0)
+            return 0.0;
+        const vec3d v = n.cross(u);
+        const double puu = t.along(u), pvv = t.along(v), puv = u.dot(t.apply(v));
+        const double mean = 0.5 * (puu + pvv), dev = std::sqrt(0.25 * (puu - pvv) * (puu - pvv) + puv * puv);
+        const double kmax = std::max(std::abs(mean + dev), std::abs(mean - dev));
+        if (kmax * size < kAlignFlatAngle)
+            return 0.0;
+        // normal curvature along a direction e is the tensor along n x e
+        auto along = [&](const vec3d& e) {
+            vec3d q = n.cross(e);
+            return q.normalize() > 0.0 ? std::abs(t.along(q)) : 0.0;
+        };
+        return (along(ab) - along(cd)) / kmax;
+    }
+
     // For flipping edge (a,b), shared by (a,b,c) and (b,a,d), to (c,d):
     // true if the new triangles (a,d,c) and (b,c,d) face the same way as
-    // the old pair (no fold), and neither the new edge nor any edge of the
-    // quad that is not already a feature would exceed the feature angle.
-    bool flip_keeps_shape(vertex* a, vertex* b, vertex* c, vertex* d) const {
+    // the old pair (no fold), the new diagonal is not clearly worse aligned
+    // with the input's curvature than the old one (see kAlignTolerance;
+    // skipped when check_alignment is false), and
+    // neither the new edge nor any edge of the quad that is not already a
+    // feature would exceed the feature angle.
+    bool flip_keeps_shape(vertex* a, vertex* b, vertex* c, vertex* d, bool check_alignment = true) const {
         const vec3d &pa = a->pos(), &pb = b->pos(), &pc = c->pos(), &pd = d->pos();
         const vec3d old_n = triangle_normal(pa, pb, pc) + triangle_normal(pb, pa, pd);
         vec3d m0 = triangle_normal(pa, pd, pc), m1 = triangle_normal(pb, pc, pd);
@@ -1230,6 +2139,8 @@ private:
         if (m0.normalize() <= 0.0 || m1.normalize() <= 0.0)
             return false;
         if (m0.dot(m1) < m_feature_threshold)
+            return false;
+        if (check_alignment && m_opts.align_diagonals && alignment_gain(a, b, c, d) < -kAlignTolerance)
             return false;
         // each quad edge as (from, to) along the new triangle holding it,
         // with that triangle's unit normal; the neighbour holds (to, from)
@@ -1377,6 +2288,12 @@ private:
             if (newnrm.dot(curnrm) <= 0.0)
                 return;
             new_min = std::min(new_min, min_triangle_angle(a->pos(), t1->pos(), t2->pos()));
+            // b's edges move to a; none may come out long enough to split
+            for (const vertex* u : {t1, t2}) {
+                const double limit = kSplitRatio * target_size((a->pos() + u->pos()) / 2.0);
+                if ((a->pos() - u->pos()).length_squared() > limit * limit)
+                    return;
+            }
 
             if (m_mesh.edge_is_feature(b, t1))
                 newfeatures.emplace_back(a, t1);
@@ -1410,14 +2327,20 @@ private:
     }
 
     remesher_options                          m_opts;
+    bool                                      m_features_only;
     double                                    m_feature_threshold;
     double                                    m_coplanar_threshold;
     double                                    m_angle_flip_threshold;  // cos of the dihedral limit
     double                                    m_closest_point_search_radius;
     geom::closest_point_on_mesh<double, vec3d> m_proj;
     input_surface                             m_surface;
+    sizing_field                              m_sizing;
+    curvature_field                           m_curvature;
     std::unordered_map<int, int>              m_home;  // vertex id -> input triangle (tracked projection)
     feature_lines                             m_feature_lines;
+    // label_features(): for each crease kept, keyed (a, b) with a->b in the
+    // triangle on the first side, the normals of the surface on its sides
+    std::map<std::pair<int, int>, std::pair<vec3d, vec3d>> m_crease_normals;
     std::unordered_set<int>                   m_feature_features;  // ids; see build_feature_lines()
     std::unordered_set<int>                   m_junctions;         // ids of input junctions
     std::unordered_map<int, int>              m_loop_of;           // vertex id -> feature loop
@@ -1427,29 +2350,112 @@ private:
 
 }  // namespace
 
-void remesh(const remesher_options& options,
-            const std::vector<double>& coords, const std::vector<int>& tris,
-            std::vector<double>& out_coords, std::vector<int>& out_tris) {
+namespace {
+
+void check_options(const remesher_options& options) {
     if (!(options.target_edge_length > 0.0))
         throw std::invalid_argument("remesh: target_edge_length must be positive");
     if (options.iterations < 0)
         throw std::invalid_argument("remesh: iterations must be non-negative");
+    if (!(options.curvature_angle >= 0.0))
+        throw std::invalid_argument("remesh: curvature_angle must be non-negative");
+    if (!(options.max_refinement >= 1.0))
+        throw std::invalid_argument("remesh: max_refinement must be at least 1");
+    if (!(options.align_min_angle >= 0.0 && options.align_min_angle <= 60.0))
+        throw std::invalid_argument("remesh: align_min_angle must be between 0 and 60");
+    if (!(options.feature_strip_width >= 0.0))
+        throw std::invalid_argument("remesh: feature_strip_width must be non-negative");
+    if (!(options.min_feature_length >= 0.0))
+        throw std::invalid_argument("remesh: min_feature_length must be non-negative");
     if (options.min_loop_vertices < 0)
         throw std::invalid_argument("remesh: min_loop_vertices must be non-negative");
+}
+
+// The input as the remesher starts from it: merged and flipped as the
+// options say, with the user's feature edits (remesher_options::
+// added_features, removed_features) carried over to its vertex numbering.
+// old_to_new receives each input vertex's index in it (-1 if dropped).
+// Works on copies, which cost little next to remeshing.
+void preprocess(const remesher_options& options, const std::vector<double>& coords, const std::vector<int>& tris,
+                std::vector<double>& in_coords, std::vector<int>& in_tris, feature_edits& edits,
+                std::vector<int>& old_to_new) {
     if (coords.size() % 3 != 0 || tris.size() % 3 != 0)
         throw std::invalid_argument("remesh: coords and tris must have a multiple of 3 entries");
-
-    std::vector<int> flipped;
-    if (options.flip_planar_input) {
-        flipped = tris;
-        flip_planar_edges(coords, flipped);
+    const int nverts = int(coords.size() / 3);
+    for (const std::vector<int>* list : {&options.added_features, &options.removed_features}) {
+        if (list->size() % 2 != 0)
+            throw std::invalid_argument("remesh: added_features and removed_features must hold pairs of indices");
+        for (int id : *list)
+            if (id < 0 || id >= nverts)
+                throw std::invalid_argument("remesh: a feature edit references a vertex index out of range");
     }
-    remesher rm(options, coords, options.flip_planar_input ? flipped : tris);
+    in_coords = coords;
+    in_tris = tris;
+    if (options.merge_vertices) {
+        merge_coincident_vertices(in_coords, in_tris, &old_to_new);
+    } else {
+        old_to_new.resize(size_t(nverts));
+        for (int v = 0; v < nverts; v++)
+            old_to_new[size_t(v)] = v;
+    }
+    auto carry = [&](const std::vector<int>& from, std::vector<int>& to) {
+        to.clear();
+        for (size_t i = 0; i + 1 < from.size(); i += 2) {
+            const int a = old_to_new[size_t(from[i])], b = old_to_new[size_t(from[i + 1])];
+            if (a >= 0 && b >= 0 && a != b)
+                to.insert(to.end(), {a, b});
+        }
+    };
+    carry(options.added_features, edits.added);
+    carry(options.removed_features, edits.removed);
+    // an edge the user made a feature must survive to be one
+    if (options.flip_planar_input)
+        flip_planar_edges(in_coords, in_tris, &edits.added);
+}
+
+}  // namespace
+
+void remesh(const remesher_options& options,
+            const std::vector<double>& coords, const std::vector<int>& tris,
+            std::vector<double>& out_coords, std::vector<int>& out_tris, std::vector<int>& out_features) {
+    check_options(options);
+    std::vector<double> in_coords;
+    std::vector<int> in_tris, old_to_new;
+    feature_edits edits;
+    preprocess(options, coords, tris, in_coords, in_tris, edits, old_to_new);
+    remesher rm(options, in_coords, in_tris, edits);
     rm.run();
 
     out_coords.clear();
     out_tris.clear();
-    rm.get_mesh(out_coords, out_tris);
+    out_features.clear();
+    rm.get_mesh(out_coords, out_tris, &out_features);
+}
+
+void remesh(const remesher_options& options,
+            const std::vector<double>& coords, const std::vector<int>& tris,
+            std::vector<double>& out_coords, std::vector<int>& out_tris) {
+    std::vector<int> features;
+    remesh(options, coords, tris, out_coords, out_tris, features);
+}
+
+void find_feature_edges(const remesher_options& options,
+                        const std::vector<double>& coords, const std::vector<int>& tris,
+                        std::vector<int>& out_features) {
+    check_options(options);
+    std::vector<double> in_coords;
+    std::vector<int> in_tris, old_to_new;
+    feature_edits edits;
+    preprocess(options, coords, tris, in_coords, in_tris, edits, old_to_new);
+    // each preprocessed vertex as the first input vertex that became it
+    std::vector<int> new_to_old(in_coords.size() / 3, -1);
+    for (size_t v = old_to_new.size(); v-- > 0;)
+        if (old_to_new[v] >= 0)
+            new_to_old[size_t(old_to_new[v])] = int(v);
+    const remesher rm(options, in_coords, in_tris, edits, true);
+    out_features.clear();
+    for (const auto& [a, b] : rm.feature_edges())
+        out_features.insert(out_features.end(), {new_to_old[size_t(a)], new_to_old[size_t(b)]});
 }
 
 }  // namespace trimesh

@@ -122,12 +122,15 @@ bool mesh::edge_is_feature(const vertex* a, const vertex* b) const {
     return m_features.count(edge_key(a, b)) != 0;
 }
 
-void mesh::get_mesh(std::vector<double>& coords, std::vector<int>& tris) const {
+void mesh::get_mesh(std::vector<double>& coords, std::vector<int>& tris, std::vector<int>* features) const {
+    const int base = static_cast<int>(coords.size() / 3);
     std::map<const vertex*, int> vid;
+    std::map<int, int> index_of_id;
     for (auto& kv : m_verts) {
         const vertex* v = kv.second;
-        const int next_id = static_cast<int>(vid.size());
+        const int next_id = base + static_cast<int>(vid.size());
         vid[v] = next_id;
+        index_of_id[v->id()] = next_id;
         coords.push_back(v->pos()[0]);
         coords.push_back(v->pos()[1]);
         coords.push_back(v->pos()[2]);
@@ -136,6 +139,19 @@ void mesh::get_mesh(std::vector<double>& coords, std::vector<int>& tris) const {
         const triangle* t = kv.second;
         for (int i = 0; i < 3; i++)
             tris.push_back(vid[t->vtx(i)]);
+    }
+    if (features) {
+        for (const halfedge& e : m_features) {
+            // the set keeps pairs whose edge has since been split or
+            // collapsed away; only edges still in the mesh count
+            if (!m_tri_for_edge.count(e) && !m_tri_for_edge.count(halfedge(e.second, e.first)))
+                continue;
+            auto a = index_of_id.find(e.first), b = index_of_id.find(e.second);
+            if (a != index_of_id.end() && b != index_of_id.end()) {
+                features->push_back(a->second);
+                features->push_back(b->second);
+            }
+        }
     }
 }
 

@@ -24,11 +24,6 @@ vec point(const mesh_data& m, int i) {
     return {m.coords[3 * i], m.coords[3 * i + 1], m.coords[3 * i + 2]};
 }
 
-vec tri_normal(const mesh_data& m, int t) {
-    const vec a = point(m, m.tris[3 * t]);
-    return (point(m, m.tris[3 * t + 1]) - a).cross(point(m, m.tris[3 * t + 2]) - a);
-}
-
 // angle at a in triangle abc, in radians; robust for thin triangles
 double corner_angle(const vec& a, const vec& b, const vec& c) {
     const vec u = b - a, v = c - a;
@@ -92,21 +87,6 @@ bounds compute_bounds(const mesh_data& m) {
 edge_list unique_edges(const mesh_data& m) {
     edge_list out;
     for (const edge_info& e : build_edges(m)) out.emplace_back(e.a, e.b);
-    return out;
-}
-
-edge_list feature_edges(const mesh_data& m, double feature_angle) {
-    const double thresh = std::cos(feature_angle * kPi / 180.0);
-    edge_list out;
-    for (const edge_info& e : build_edges(m)) {
-        bool feature = e.count != 2;  // boundary (or non-manifold)
-        if (!feature) {
-            vec n1 = tri_normal(m, e.tri[0]), n2 = tri_normal(m, e.tri[1]);
-            const double l = n1.length() * n2.length();
-            feature = l > 0 && n1.dot(n2) / l < thresh;
-        }
-        if (feature) out.emplace_back(e.a, e.b);
-    }
     return out;
 }
 

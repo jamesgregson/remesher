@@ -22,9 +22,11 @@ target_include_directories(utilities SYSTEM INTERFACE ${CMAKE_SOURCE_DIR}/third_
 add_library(remesher_lib STATIC
   src/mesh.cpp
   src/obj_io.cpp
+  src/merge_vertices.cpp
   src/planar_flip.cpp
   src/remesher.cpp
   include/mesh.h
+  include/merge_vertices.h
   include/obj_io.h
   include/remesher.h
 )
@@ -49,6 +51,7 @@ if(REMESHER_BUILD_VIEWER)
     message(STATUS "remesher_viewer is only set up for macOS and Linux - skipping")
   else()
     add_executable(remesher_viewer
+      viewer/feature_edit.cpp
       viewer/main.cpp
       viewer/mesh_data.cpp
       viewer/render.cpp

@@ -40,7 +40,16 @@ int main(int argc, const char** argv) {
     clopts.add_optional_parameter("-size",   ARGUMENT_DOUBLE, &relative_size,      1, "edge length as fraction of bounding box longest side");
     clopts.add_optional_parameter("-feat",   ARGUMENT_DOUBLE, &opts.feature_angle, 1, "feature threshold, degrees");
     clopts.add_optional_parameter("-iters",  ARGUMENT_INT,    &opts.iterations,    1, "number of remeshing iterations to perform");
+    clopts.add_optional_parameter("-curv",   ARGUMENT_DOUBLE, &opts.curvature_angle, 1, "shorten edges where the surface curves so its normal turns at most this many degrees per edge (0: uniform)");
+    clopts.add_optional_parameter("-maxrefine", ARGUMENT_DOUBLE, &opts.max_refinement, 1, "curvature refinement never makes edges shorter than the target edge length divided by this");
+    clopts.add_optional_parameter("-stripwidth", ARGUMENT_DOUBLE, &opts.feature_strip_width, 1, "creases on input triangles thinner than this fraction of the target edge length are judged across them (0: off)");
+    clopts.add_optional_parameter("-minfeature", ARGUMENT_DOUBLE, &opts.min_feature_length, 1, "drop dangling crease lines and small crease loops shorter than this fraction of the target edge length (0: off)");
     clopts.add_optional_parameter("-minloop", ARGUMENT_INT,   &opts.min_loop_vertices, 1, "never coarsen a closed feature or boundary loop below this many vertices (0: no limit)");
+    bool no_align = false;
+    clopts.add_optional_parameter("-noalign",    ARGUMENT_FLAG, &no_align, 0, "don't flip diagonals to follow the input's curvature");
+    clopts.add_optional_parameter("-alignangle", ARGUMENT_DOUBLE, &opts.align_min_angle, 1, "flips that align diagonals with the curvature may not create angles below this (degrees)");
+    bool merge = false;
+    clopts.add_optional_parameter("-merge",      ARGUMENT_FLAG, &merge, 0, "merge input vertices with exactly the same coordinates before remeshing");
     bool no_input_flip = false, no_angle_flip = false, no_valence_collapse = false, no_balance = false, no_valence4 = false, untracked = false, no_valence3 = false;
     clopts.add_optional_parameter("-noflip",     ARGUMENT_FLAG, &no_input_flip, 0, "don't flip edges between coplanar input triangles before remeshing");
     clopts.add_optional_parameter("-noangleflip", ARGUMENT_FLAG, &no_angle_flip, 0, "don't flip non-feature edges to improve angles after each iteration");
@@ -51,6 +60,8 @@ int main(int argc, const char** argv) {
     clopts.add_optional_parameter("-untracked", ARGUMENT_FLAG, &untracked, 0, "project onto the nearest input point anywhere instead of walking the input surface from each vertex's own triangle");
     if (!clopts.parse(argc, argv))
         return 1;
+    opts.merge_vertices = merge;
+    opts.align_diagonals = !no_align;
     opts.flip_planar_input = !no_input_flip;
     opts.flip_for_angles = !no_angle_flip;
     opts.collapse_valence5_pairs = !no_valence_collapse;

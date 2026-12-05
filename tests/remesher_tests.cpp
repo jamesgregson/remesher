@@ -6,11 +6,13 @@
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <map>
 #include <stdexcept>
 #include <string>
 #include <vector>
 
 #include "mesh.h"
+#include "merge_vertices.h"
 #include "obj_io.h"
 #include "planar_flip.h"
 #include "remesher.h"
@@ -328,6 +330,7 @@ void test_valence5_collapse() {
     remesher_options opts;
     opts.target_edge_length = 3.0;  // about 2% of the bunny's size
     opts.feature_angle = 180.0;       // smooth: every vertex may take part
+    opts.align_diagonals = false;     // its flips trade valence for alignment
     opts.collapse_valence5_pairs = false;
     const int before = count_valence5_pairs(run_remesh(in, opts));
     opts.collapse_valence5_pairs = true;
@@ -377,30 +380,42 @@ void test_balance_valence() {
     CHECK(is_closed_manifold(out));
 }
 
-// On a smooth closed mesh no vertex is on a feature, so every valence-4
-// vertex should go unless both fillings would make a bad triangle.
+// Valence flips clear most valence-4 vertices; on camelhead (smooth, with an
+// open boundary) a few survive them. Away from the boundary none is on a
+// feature, so each should go unless both fillings would make a bad triangle.
 void test_remove_valence4() {
     tri_mesh in;
-    load_obj(std::string(MESH_DIR) + "/bunny.obj", in.coords, in.tris);
+    load_obj(std::string(MESH_DIR) + "/camelhead.obj", in.coords, in.tris);
     remesher_options opts;
-    opts.target_edge_length = 3.0;  // about 2% of the bunny's size
+    opts.target_edge_length = 0.02;  // 2% of the model's size
     opts.feature_angle = 180.0;
-    const auto count_valence4 = [](const tri_mesh& m) {
+    opts.align_diagonals = false;  // its flips trade valence for alignment
+    const auto count_interior_valence4 = [](const tri_mesh& m) {
         std::vector<int> valence(m.coords.size() / 3, 0);
-        for (int v : m.tris)
-            valence[v]++;
-        return int(std::count(valence.begin(), valence.end(), 4));
+        std::map<std::pair<int, int>, int> edge_uses;
+        for (size_t i = 0; i < m.tris.size(); i++) {
+            valence[size_t(m.tris[i])]++;
+            const int a = m.tris[i], b = m.tris[i % 3 == 2 ? i - 2 : i + 1];
+            edge_uses[{std::min(a, b), std::max(a, b)}]++;
+        }
+        std::vector<bool> boundary(valence.size(), false);
+        for (const auto& [e, uses] : edge_uses)
+            if (uses == 1)
+                boundary[size_t(e.first)] = boundary[size_t(e.second)] = true;
+        int count = 0;
+        for (size_t v = 0; v < valence.size(); v++)
+            count += !boundary[v] && valence[v] == 4;
+        return count;
     };
     opts.remove_valence4 = false;
-    const int before = count_valence4(run_remesh(in, opts));
+    const int before = count_interior_valence4(run_remesh(in, opts));
     opts.remove_valence4 = true;
     const tri_mesh out = run_remesh(in, opts);
-    const int after = count_valence4(out);
-    std::cerr << "valence-4 vertices: " << before << " -> " << after << "\n";
+    const int after = count_interior_valence4(out);
+    std::cerr << "interior valence-4 vertices: " << before << " -> " << after << "\n";
     CHECK(before > 0);
     CHECK(after == 0);
     CHECK(count_degenerate(out) == 0);
-    CHECK(is_closed_manifold(out));
 }
 
 // A capped cylinder (radius 1, height 2, 32 segments): its two rims are
@@ -429,7 +444,9 @@ void test_min_loop_vertices() {
             used[size_t(v)] = true;
         for (size_t v = 0; v < used.size(); v++) {
             const double x = m.coords[3 * v], y = m.coords[3 * v + 1], z = m.coords[3 * v + 2];
-            if (used[v] && std::abs(std::hypot(x, y) - 1.0) < 1e-6 && std::abs(std::abs(z) - 1.0) < 1e-9)
+            // on a rim: in a cap's plane, on the input's 32-gon (vertices
+            // slide along its edges, so not necessarily on the circle)
+            if (used[v] && std::hypot(x, y) > 0.99 && std::abs(std::abs(z) - 1.0) < 1e-9)
                 n[z > 0]++;
         }
         return std::min(n[0], n[1]);
@@ -450,6 +467,273 @@ void test_min_loop_vertices() {
     CHECK(throws<std::invalid_argument>([&] { run_remesh(cyl, opts); }));
 }
 
+// The cube with every face given its own four vertices, as if each face
+// had been exported separately: 24 vertices, no shared edges.
+tri_mesh make_split_cube() {
+    const tri_mesh cube = make_cube();
+    tri_mesh m;
+    for (size_t i = 0; i < cube.tris.size(); i += 6) {
+        const int base = int(m.coords.size() / 3);
+        const int corners[4] = {cube.tris[i], cube.tris[i + 1], cube.tris[i + 2], cube.tris[i + 5]};
+        for (int c : corners)
+            m.coords.insert(m.coords.end(), cube.coords.begin() + 3 * c, cube.coords.begin() + 3 * c + 3);
+        m.tris.insert(m.tris.end(), {base, base + 1, base + 2, base, base + 2, base + 3});
+    }
+    return m;
+}
+
+void test_merge_vertices() {
+    tri_mesh m = make_split_cube();
+    CHECK(!is_closed_manifold(m));
+    CHECK(merge_coincident_vertices(m.coords, m.tris) == 16);
+    CHECK(m.coords.size() == 8 * 3);
+    CHECK(m.tris.size() == 12 * 3);
+    CHECK(is_closed_manifold(m));
+    CHECK(merge_coincident_vertices(m.coords, m.tris) == 0);  // nothing left to merge
+
+    // a triangle that loses a corner, and a repeat in the other orientation,
+    // are dropped; -0.0 and 0.0 are the same point
+    std::vector<double> coords = {0, 0, 0, 1, 0, 0, 0, 1, 0, -0.0, 0, 0, 5, 5, 5};
+    std::vector<int> tris = {0, 1, 2, 3, 1, 0, 2, 1, 3};
+    CHECK(merge_coincident_vertices(coords, tris) == 1);
+    CHECK((tris == std::vector<int>{0, 1, 2}));
+    CHECK(coords.size() == 3 * 3);  // the copy and the unused vertex are gone
+
+    std::vector<int> bad = {0, 1, 7};
+    CHECK(throws<std::invalid_argument>([&] { merge_coincident_vertices(coords, bad); }));
+
+    // as a remeshing step: the separately exported faces become one solid
+    remesher_options opts;
+    opts.target_edge_length = 0.2;
+    CHECK(!is_closed_manifold(run_remesh(make_split_cube(), opts)));
+    opts.merge_vertices = true;
+    const tri_mesh out = run_remesh(make_split_cube(), opts);
+    CHECK(is_closed_manifold(out));
+    CHECK(has_point(out, 0.5, 0.5, 0.5));  // corners are kept
+}
+
+// Edges along a cylinder's axis bend the surface least; edges across it bend
+// it most. On a finely triangulated cylinder with random diagonals,
+// aligning diagonals with the curvature should leave far fewer sharply bent
+// edges than leaving them as the valence and angle passes put them.
+void test_align_diagonals() {
+    const int around = 64, along = 96;
+    const double length = 6.0;
+    tri_mesh cyl;
+    for (int j = 0; j <= along; j++)
+        for (int i = 0; i < around; i++) {
+            const double a = 2.0 * pi * i / around;
+            cyl.coords.insert(cyl.coords.end(), {std::cos(a), std::sin(a), -0.5 * length + length * j / along});
+        }
+    const auto id = [&](int i, int j) { return j * around + i % around; };
+    unsigned seed = 1;
+    for (int j = 0; j < along; j++)
+        for (int i = 0; i < around; i++) {
+            const int a = id(i, j), b = id(i + 1, j), c = id(i + 1, j + 1), d = id(i, j + 1);
+            seed = seed * 1103515245u + 12345u;
+            if ((seed >> 16) & 1)
+                cyl.tris.insert(cyl.tris.end(), {a, b, c, a, c, d});
+            else
+                cyl.tris.insert(cyl.tris.end(), {a, b, d, b, c, d});
+        }
+    const int bottom = int(cyl.coords.size() / 3), top = bottom + 1;
+    cyl.coords.insert(cyl.coords.end(), {0, 0, -0.5 * length, 0, 0, 0.5 * length});
+    for (int i = 0; i < around; i++) {
+        cyl.tris.insert(cyl.tris.end(), {bottom, id(i + 1, 0), id(i, 0)});
+        cyl.tris.insert(cyl.tris.end(), {top, id(i, along), id(i + 1, along)});
+    }
+    // non-feature edges whose triangles meet at more than 15 degrees
+    const auto sharp_bends = [](const tri_mesh& m) {
+        std::map<std::pair<int, int>, int> tri_of;
+        for (size_t t = 0; t < m.tris.size() / 3; t++)
+            for (int k = 0; k < 3; k++)
+                tri_of[{m.tris[3 * t + k], m.tris[3 * t + (k + 1) % 3]}] = int(t);
+        const auto normal = [&](int t) {
+            const auto p = [&](int k) {
+                const int v = m.tris[3 * size_t(t) + size_t(k)];
+                return vec3d(m.coords[3 * size_t(v)], m.coords[3 * size_t(v) + 1], m.coords[3 * size_t(v) + 2]);
+            };
+            vec3d n = (p(1) - p(0)).cross(p(2) - p(0));
+            n.normalize();
+            return n;
+        };
+        int count = 0;
+        for (const auto& [e, t] : tri_of) {
+            auto twin = tri_of.find({e.second, e.first});
+            if (e.first > e.second || twin == tri_of.end())
+                continue;
+            const double c = normal(t).dot(normal(twin->second));
+            count += c < std::cos(15.0 * pi / 180.0) && c > std::cos(45.0 * pi / 180.0);
+        }
+        return count;
+    };
+    remesher_options opts;
+    opts.target_edge_length = 0.36;
+    opts.feature_angle = 45.0;
+    opts.align_diagonals = false;
+    const int before = sharp_bends(run_remesh(cyl, opts));
+    opts.align_diagonals = true;
+    const tri_mesh out = run_remesh(cyl, opts);
+    const int after = sharp_bends(out);
+    std::cerr << "edges bent 15-45 degrees: " << before << " -> " << after << "\n";
+    CHECK(after < before / 2);
+    CHECK(count_degenerate(out) == 0);
+    CHECK(is_closed_manifold(out));
+
+    opts.align_min_angle = 61.0;
+    CHECK(throws<std::invalid_argument>([&] { run_remesh(cyl, opts); }));
+}
+
+// The feature edges reported for the input and the output are the
+// remesher's own: on a cube, its 12 edges and nothing across a face.
+void test_feature_edges() {
+    const tri_mesh cube = make_cube();
+    remesher_options opts;
+    opts.target_edge_length = 0.2;
+    const std::vector<double>& coords = cube.coords;
+    std::vector<int> features;
+    find_feature_edges(opts, cube.coords, cube.tris, features);
+    CHECK(features.size() == 12 * 2);
+    // every reported edge runs along a cube edge: two coordinates at +-0.5
+    const auto on_cube_edge = [](const std::vector<double>& c, int a, int b) {
+        int fixed = 0;
+        for (int k = 0; k < 3; k++)
+            fixed += std::abs(std::abs(c[3 * size_t(a) + size_t(k)]) - 0.5) < 1e-9 &&
+                     std::abs(c[3 * size_t(a) + size_t(k)] - c[3 * size_t(b) + size_t(k)]) < 1e-9;
+        return fixed >= 2;
+    };
+    for (size_t i = 0; i + 1 < features.size(); i += 2)
+        CHECK(on_cube_edge(coords, features[i], features[i + 1]));
+
+    tri_mesh out;
+    remesh(opts, cube.coords, cube.tris, out.coords, out.tris, features);
+    double total = 0.0;
+    bool all_on_edges = true;
+    for (size_t i = 0; i + 1 < features.size(); i += 2) {
+        all_on_edges &= on_cube_edge(out.coords, features[i], features[i + 1]);
+        double d2 = 0.0;
+        for (int k = 0; k < 3; k++) {
+            const double d = out.coords[3 * size_t(features[i]) + size_t(k)] - out.coords[3 * size_t(features[i + 1]) + size_t(k)];
+            d2 += d * d;
+        }
+        total += std::sqrt(d2);
+    }
+    CHECK(all_on_edges);
+    CHECK(std::abs(total - 12.0) < 1e-9);  // the 12 unit edges, each covered exactly once
+}
+
+// A flat n x n grid of unit squares in z = 0, each split along the same
+// diagonal; vertex (i, j) has index j * (n + 1) + i.
+tri_mesh make_grid(int n, double spacing) {
+    tri_mesh m;
+    for (int j = 0; j <= n; j++)
+        for (int i = 0; i <= n; i++)
+            m.coords.insert(m.coords.end(), {i * spacing, j * spacing, 0.0});
+    for (int j = 0; j < n; j++)
+        for (int i = 0; i < n; i++) {
+            const int a = j * (n + 1) + i, b = a + 1, c = a + n + 2, d = a + n + 1;
+            m.tris.insert(m.tris.end(), {a, b, c, a, c, d});
+        }
+    return m;
+}
+
+size_t count_features(const remesher_options& opts, const tri_mesh& m) {
+    std::vector<int> features;
+    find_feature_edges(opts, m.coords, m.tris, features);
+    return features.size() / 2;
+}
+
+// Creases the output cannot resolve are filtered out of the input's features:
+// a fold made by a sliver's bad normal (feature_strip_width), and a tiny
+// bump's cluster of short creases (min_feature_length). Real features stay.
+void test_thin_features() {
+    const size_t boundary = 4 * 6;
+
+    // A sliver on a flat grid: vertex (3, 3) moved to within 0.001 of the
+    // edge from (2, 2) to (3, 2) and lifted by 0.001, so triangle
+    // (2,2)-(3,2)-(3,3) tilts by about 45 degrees.
+    tri_mesh sliver = make_grid(6, 1.0);
+    const size_t v = 3 * 7 + 3;
+    sliver.coords[3 * v + 0] = 2.5;
+    sliver.coords[3 * v + 1] = 2.001;
+    sliver.coords[3 * v + 2] = 0.001;
+    remesher_options opts;
+    opts.target_edge_length = 1.0;
+    opts.feature_angle = 30.0;
+    opts.min_feature_length = 0.0;
+    opts.feature_strip_width = 0.0;
+    CHECK(count_features(opts, sliver) == boundary + 3);
+    opts.feature_strip_width = 0.3;
+    CHECK(count_features(opts, sliver) == boundary);
+
+    // A bump: one vertex of a fine grid lifted, creasing the triangles
+    // around it, a cluster of short creases with junctions.
+    tri_mesh bump = make_grid(20, 0.1);
+    bump.coords[3 * (10 * 21 + 10) + 2] = 0.05;
+    opts.feature_angle = 20.0;
+    opts.feature_strip_width = 0.0;
+    const size_t bump_boundary = 4 * 20;
+    CHECK(count_features(opts, bump) > bump_boundary);
+    opts.min_feature_length = 1.0;
+    CHECK(count_features(opts, bump) == bump_boundary);
+
+    // the cube keeps its 12 edges with both filters on
+    opts = remesher_options();
+    opts.target_edge_length = 0.2;
+    CHECK(count_features(opts, make_cube()) == 12);
+}
+
+// Feature edits: added edges are features whatever their angle (and
+// survive the planar flips and the filters), removed ones never are.
+void test_feature_edits() {
+    // a line across the middle of a flat grid
+    const tri_mesh grid = make_grid(6, 1.0);
+    remesher_options opts;
+    opts.target_edge_length = 1.0;
+    for (int i = 0; i < 6; i++)
+        opts.added_features.insert(opts.added_features.end(), {3 * 7 + i, 3 * 7 + i + 1});
+    CHECK(count_features(opts, grid) == 4 * 6 + 6);
+    // a single short edge would be filtered as a spur, but not when added
+    opts.added_features = {3 * 7 + 3, 3 * 7 + 4};
+    CHECK(count_features(opts, grid) == 4 * 6 + 1);
+    // not an edge of the mesh: ignored
+    opts.added_features = {0, 48};
+    CHECK(count_features(opts, grid) == 4 * 6);
+
+    // removing one of the cube's edges
+    const tri_mesh cube = make_cube();
+    opts = remesher_options();
+    opts.target_edge_length = 0.2;
+    std::vector<int> features;
+    find_feature_edges(opts, cube.coords, cube.tris, features);
+    opts.removed_features = {features[0], features[1]};
+    CHECK(count_features(opts, cube) == 11);
+    tri_mesh out;
+    std::vector<int> out_features;
+    remesh(opts, cube.coords, cube.tris, out.coords, out.tris, out_features);
+    double total = 0.0;
+    for (size_t i = 0; i + 1 < out_features.size(); i += 2) {
+        double d2 = 0.0;
+        for (int k = 0; k < 3; k++) {
+            const double d = out.coords[3 * size_t(out_features[i]) + size_t(k)] -
+                             out.coords[3 * size_t(out_features[i + 1]) + size_t(k)];
+            d2 += d * d;
+        }
+        total += std::sqrt(d2);
+    }
+    CHECK(total < 11.5);  // at most 11 unit edges kept
+
+    // indices refer to the input even when vertices are merged: a cube
+    // with every corner repeated once (duplicates appended, unused)
+    tri_mesh dup = cube;
+    dup.coords.insert(dup.coords.end(), cube.coords.begin(), cube.coords.end());
+    opts.merge_vertices = true;
+    CHECK(count_features(opts, dup) == 11);
+
+    opts.removed_features = {0};
+    CHECK(throws<std::invalid_argument>([&] { count_features(opts, cube); }));
+}
+
 }  // namespace
 
 int main() {
@@ -468,6 +752,11 @@ int main() {
         {"balance_valence", test_balance_valence},
         {"remove_valence4", test_remove_valence4},
         {"min_loop_vertices", test_min_loop_vertices},
+        {"merge_vertices", test_merge_vertices},
+        {"align_diagonals", test_align_diagonals},
+        {"feature_edges", test_feature_edges},
+        {"thin_features", test_thin_features},
+        {"feature_edits", test_feature_edits},
     };
     for (auto& t : tests) {
         const int before = g_failures;

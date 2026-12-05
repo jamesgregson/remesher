@@ -2,7 +2,11 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdint>
 #include <cstdio>
+#include <unordered_map>
+#include <unordered_set>
+#include <utility>
 #include <vector>
 
 namespace viewer {
@@ -88,6 +92,39 @@ const char* kLineFs = R"(
 uniform vec4 u_color;
 out vec4 frag;
 void main() { frag = u_color; }
+)";
+
+// Lines of a given width in pixels, as screen-space quads (core profile
+// OpenGL ignores glLineWidth above 1). Each segment is two triangles; every
+// corner knows its own endpoint, the other one, and which side it is on.
+// Ends are extended by half the width so consecutive segments overlap at
+// joins. The quad is pulled towards the eye by about its own width in
+// world units, so a thick line on a crease is not half buried in the
+// faces beside it.
+const char* kThickLineVs = R"(
+#version 330 core
+layout(location=0) in vec3 a_pos;
+layout(location=1) in vec3 a_other;
+layout(location=2) in float a_side;
+uniform mat4 u_proj, u_view;
+uniform vec2 u_viewport;  // pixels
+uniform float u_width;    // pixels
+void main() {
+    vec4 e = u_view * vec4(a_pos, 1.0);
+    // the world size of one pixel at this depth
+    float pixel = 2.0 * max(-e.z, 0.0) / (u_proj[1][1] * u_viewport.y);
+    e.xyz -= normalize(e.xyz) * pixel * u_width;
+    vec4 p = u_proj * e;
+    vec4 q = u_proj * u_view * vec4(a_other, 1.0);
+    vec2 half_vp = 0.5 * u_viewport;
+    vec2 d = q.xy / q.w * half_vp - p.xy / p.w * half_vp;
+    float len = length(d);
+    d = len > 1e-6 ? d / len : vec2(1.0, 0.0);
+    vec2 n = vec2(-d.y, d.x);
+    vec2 offset = (n * a_side - d) * (0.5 * u_width);
+    p.xy += offset / half_vp * p.w;
+    gl_Position = p;
+}
 )";
 
 // round markers with a dark rim, sized in pixels
@@ -176,6 +213,28 @@ GLuint build_program(const char* vs_src, const char* fs_src) {
 
 void push_point(std::vector<float>& out, const mesh_data& m, int v, const double origin[3]) {
     for (int k = 0; k < 3; k++) out.push_back(float(m.coords[3 * v + k] - origin[k]));
+}
+
+// six corners (two triangles) per edge for kThickLineVs: position, the
+// other endpoint, side
+std::vector<float> thick_line_vertices(const mesh_data& m, const edge_list& edges, const double origin[3]) {
+    std::vector<float> v;
+    v.reserve(edges.size() * 6 * 7);
+    for (auto& e : edges) {
+        float a[3], b[3];
+        for (int k = 0; k < 3; k++) {
+            a[k] = float(m.coords[3 * size_t(e.first) + size_t(k)] - origin[k]);
+            b[k] = float(m.coords[3 * size_t(e.second) + size_t(k)] - origin[k]);
+        }
+        // the other endpoint's perpendicular points the opposite way, so its
+        // side +1 lies beside this end's side -1
+        auto corner = [&](const float* p, const float* q, float side) {
+            v.insert(v.end(), {p[0], p[1], p[2], q[0], q[1], q[2], side});
+        };
+        corner(a, b, 1.f), corner(a, b, -1.f), corner(b, a, 1.f);
+        corner(a, b, 1.f), corner(b, a, 1.f), corner(b, a, -1.f);
+    }
+    return v;
 }
 
 std::vector<float> line_vertices(const mesh_data& m, const edge_list& edges, const double origin[3]) {
@@ -296,6 +355,33 @@ void camera::focus(const float model_point[3], float new_distance) {
     distance = std::clamp(new_distance, scene_radius * 0.002f, scene_radius * 40.f);
 }
 
+void camera::fit(const std::vector<double>& coords, const double origin[3], float aspect) {
+    if (coords.size() < 3 || !(aspect > 0.f)) return;
+    // the orientation alone: model -> rotated frame, and world -> rotated frame
+    camera c = *this;
+    c.target[0] = c.target[1] = c.target[2] = 0.f;
+    c.distance = 0.f;
+    const mat4 mv = c.view();
+
+    // The camera stays on the line through the mesh centre (the pivot that
+    // rotation turns about), so the mesh stays centred and doesn't swing
+    // across the view when rotated afterwards; only the distance changes.
+    // A point (x, y, z) in the rotated frame is in view of a camera at
+    // (0, 0, cz) looking down -z when |x| <= tx (cz - z), and the same for
+    // y, so cz must be at least z + |x| / tx and z + |y| / ty.
+    constexpr float kMargin = 0.95f;  // fraction of the view the mesh fills
+    const double ty = std::tan(fov_y(aspect) * 0.5) * kMargin, tx = ty * aspect;
+    double cz = 0.0;
+    for (size_t i = 0; i + 2 < coords.size(); i += 3) {
+        const double p[3] = {coords[i] - origin[0], coords[i + 1] - origin[1], coords[i + 2] - origin[2]};
+        double q[3];
+        for (int r = 0; r < 3; r++) q[r] = mv.m[r] * p[0] + mv.m[4 + r] * p[1] + mv.m[8 + r] * p[2];
+        cz = std::max(cz, q[2] + std::max(std::abs(q[0]) / tx, std::abs(q[1]) / ty));
+    }
+    target[0] = target[1] = target[2] = 0.f;
+    distance = std::clamp(float(cz), scene_radius * 0.002f, scene_radius * 40.f);
+}
+
 void camera::zoom(float ticks) {
     distance = std::clamp(distance * std::pow(0.88f, ticks), scene_radius * 0.002f, scene_radius * 40.f);
 }
@@ -345,9 +431,10 @@ gpu_mesh& gpu_mesh::operator=(gpu_mesh&& o) noexcept {
     if (this != &o) {
         release();
         tri_ = o.tri_;
+        tri_smooth_ = o.tri_smooth_;
         wire_ = o.wire_;
         feat_ = o.feat_;
-        o.tri_ = o.wire_ = o.feat_ = buffer{};
+        o.tri_ = o.tri_smooth_ = o.wire_ = o.feat_ = buffer{};
         for (int k = 0; k < kDegeneracyKinds; k++) {
             degen_lines_[k] = o.degen_lines_[k];
             degen_markers_[k] = o.degen_markers_[k];
@@ -390,6 +477,7 @@ void gpu_mesh::free(buffer& b) {
 
 void gpu_mesh::release() {
     free(tri_);
+    free(tri_smooth_);
     free(wire_);
     free(feat_);
     for (int k = 0; k < kDegeneracyKinds; k++) {
@@ -398,6 +486,92 @@ void gpu_mesh::release() {
     }
     for (buffer& b : valence_) free(b);
 }
+
+namespace {
+
+std::uint64_t edge_key(int a, int b) {
+    if (a > b) std::swap(a, b);
+    return (std::uint64_t(std::uint32_t(a)) << 32) | std::uint32_t(b);
+}
+
+// Position + normal per triangle corner, with normals smoothed within each
+// fan of triangles around a vertex that is not cut by a feature, boundary or
+// non-manifold edge. Face normals are weighted by the corner angle, so the
+// result does not depend on how a flat region is triangulated.
+std::vector<float> smooth_vertices(const mesh_data& m, const edge_list& features, const double origin[3]) {
+    const int nt = m.num_triangles();
+    std::unordered_set<std::uint64_t> sharp;
+    for (const auto& [a, b] : features) sharp.insert(edge_key(a, b));
+    std::unordered_map<std::uint64_t, std::vector<int>> edge_tris;
+    for (int t = 0; t < nt; t++)
+        for (int c = 0; c < 3; c++) edge_tris[edge_key(m.tris[3 * t + c], m.tris[3 * t + (c + 1) % 3])].push_back(t);
+
+    // corners 3t+c; union corners at the same vertex across smooth edges
+    std::vector<int> parent(size_t(3 * nt));
+    for (size_t i = 0; i < parent.size(); i++) parent[i] = int(i);
+    auto find = [&](int x) {
+        while (parent[size_t(x)] != x) x = parent[size_t(x)] = parent[size_t(parent[size_t(x)])];
+        return x;
+    };
+    auto corner = [&](int t, int v) {
+        for (int c = 0; c < 3; c++)
+            if (m.tris[3 * t + c] == v) return 3 * t + c;
+        return -1;
+    };
+    for (const auto& [key, ts] : edge_tris) {
+        if (ts.size() != 2 || sharp.count(key)) continue;
+        const int a = int(key >> 32), b = int(key & 0xffffffffu);
+        for (int v : {a, b}) {
+            const int c0 = corner(ts[0], v), c1 = corner(ts[1], v);
+            if (c0 >= 0 && c1 >= 0) parent[size_t(find(c0))] = find(c1);
+        }
+    }
+
+    // angle-weighted face normals summed per group
+    std::vector<double> face_n(size_t(9 * nt));  // weighted normal per corner
+    std::vector<double> group_n(size_t(9 * nt), 0.0);
+    for (int t = 0; t < nt; t++) {
+        const double* p[3];
+        for (int c = 0; c < 3; c++) p[c] = &m.coords[3 * size_t(m.tris[3 * t + c])];
+        const double e1[3] = {p[1][0] - p[0][0], p[1][1] - p[0][1], p[1][2] - p[0][2]};
+        const double e2[3] = {p[2][0] - p[0][0], p[2][1] - p[0][1], p[2][2] - p[0][2]};
+        double n[3] = {e1[1] * e2[2] - e1[2] * e2[1], e1[2] * e2[0] - e1[0] * e2[2], e1[0] * e2[1] - e1[1] * e2[0]};
+        const double l = std::sqrt(n[0] * n[0] + n[1] * n[1] + n[2] * n[2]);
+        if (l > 0)
+            for (double& x : n) x /= l;
+        for (int c = 0; c < 3; c++) {
+            const double* o = p[c];
+            const double* q = p[(c + 1) % 3];
+            const double* r = p[(c + 2) % 3];
+            const double u[3] = {q[0] - o[0], q[1] - o[1], q[2] - o[2]};
+            const double w[3] = {r[0] - o[0], r[1] - o[1], r[2] - o[2]};
+            const double cr[3] = {u[1] * w[2] - u[2] * w[1], u[2] * w[0] - u[0] * w[2], u[0] * w[1] - u[1] * w[0]};
+            const double angle = std::atan2(std::sqrt(cr[0] * cr[0] + cr[1] * cr[1] + cr[2] * cr[2]),
+                                            u[0] * w[0] + u[1] * w[1] + u[2] * w[2]);
+            const int k = 3 * t + c, g = find(k);
+            for (int i = 0; i < 3; i++) {
+                face_n[size_t(3 * k + i)] = n[i];
+                group_n[size_t(3 * g + i)] += angle * n[i];
+            }
+        }
+    }
+
+    std::vector<float> v;
+    v.reserve(size_t(18 * nt));
+    for (int k = 0; k < 3 * nt; k++) {
+        const double* p = &m.coords[3 * size_t(m.tris[size_t(k)])];
+        const double* g = &group_n[size_t(3 * find(k))];
+        const double l = std::sqrt(g[0] * g[0] + g[1] * g[1] + g[2] * g[2]);
+        // a group whose normals cancel falls back to the face normal
+        const double* n = l > 0 ? g : &face_n[size_t(3 * k)];
+        const double s = l > 0 ? 1.0 / l : 1.0;
+        v.insert(v.end(), {float(p[0] - origin[0]), float(p[1] - origin[1]), float(p[2] - origin[2]), float(n[0] * s),
+                           float(n[1] * s), float(n[2] * s)});
+    }
+    return v;
+}
+
+}  // namespace
 
 void gpu_mesh::set_surface(const mesh_data& m, const double origin[3]) {
     // three unshared vertices per triangle so each face gets its own normal
@@ -425,9 +599,12 @@ void gpu_mesh::set_surface(const mesh_data& m, const double origin[3]) {
 }
 
 void gpu_mesh::set_features(const mesh_data& m, const edge_list& features, const double origin[3]) {
-    const std::vector<float> f = line_vertices(m, features, origin);
-    int line_components[] = {3};
-    upload(feat_, f.data(), f.size(), line_components, 1);
+    const std::vector<float> f = thick_line_vertices(m, features, origin);
+    int thick_components[] = {3, 3, 1};
+    upload(feat_, f.data(), f.size(), thick_components, 3);
+    const std::vector<float> s = smooth_vertices(m, features, origin);
+    int tri_components[] = {3, 3};
+    upload(tri_smooth_, s.data(), s.size(), tri_components, 2);
 }
 
 void gpu_mesh::set_degeneracies(const mesh_data& m, const degeneracy_report& report, const double origin[3]) {
@@ -459,6 +636,11 @@ void gpu_mesh::set_valence(const mesh_data& m, const valence_report& report, con
     }
 }
 
+const float* feature_color() {
+    static const float color[3] = {1.0f, 0.62f, 0.10f};  // orange
+    return color;
+}
+
 const float* valence_color(bool high) {
     static const float colors[2][3] = {
         {0.30f, 0.90f, 0.40f},  // below 6: green
@@ -484,6 +666,7 @@ const float* degeneracy_color(degeneracy kind) {
 renderer::~renderer() {
     if (surface_prog_) glDeleteProgram(surface_prog_);
     if (line_prog_) glDeleteProgram(line_prog_);
+    if (thick_prog_) glDeleteProgram(thick_prog_);
     if (bg_prog_) glDeleteProgram(bg_prog_);
     if (marker_prog_) glDeleteProgram(marker_prog_);
     if (bg_vao_) glDeleteVertexArrays(1, &bg_vao_);
@@ -492,9 +675,13 @@ renderer::~renderer() {
 bool renderer::init() {
     surface_prog_ = build_program(kSurfaceVs, kSurfaceFs);
     line_prog_ = build_program(kLineVs, kLineFs);
+    thick_prog_ = build_program(kThickLineVs, kLineFs);
     bg_prog_ = build_program(kBackgroundVs, kBackgroundFs);
     marker_prog_ = build_program(kMarkerVs, kMarkerFs);
-    if (!surface_prog_ || !line_prog_ || !bg_prog_ || !marker_prog_) return false;
+    if (!surface_prog_ || !line_prog_ || !thick_prog_ || !bg_prog_ || !marker_prog_) return false;
+    tu_ = {glGetUniformLocation(thick_prog_, "u_proj"), glGetUniformLocation(thick_prog_, "u_view"),
+           glGetUniformLocation(thick_prog_, "u_color"), glGetUniformLocation(thick_prog_, "u_viewport"),
+           glGetUniformLocation(thick_prog_, "u_width")};
     mu_ = {glGetUniformLocation(marker_prog_, "u_proj"), glGetUniformLocation(marker_prog_, "u_view"),
            glGetUniformLocation(marker_prog_, "u_color"), glGetUniformLocation(marker_prog_, "u_size")};
     su_ = {glGetUniformLocation(surface_prog_, "u_proj"), glGetUniformLocation(surface_prog_, "u_view"),
@@ -537,8 +724,9 @@ void renderer::draw(const gpu_mesh& mesh, const camera& cam, int x, int y, int w
         glUniformMatrix4fv(su_.proj, 1, GL_FALSE, proj.m);
         glUniformMatrix4fv(su_.view, 1, GL_FALSE, view.m);
         glUniform4f(su_.color, style.color[0], style.color[1], style.color[2], 1.f);
-        glBindVertexArray(mesh.tri_.vao);
-        glDrawArrays(GL_TRIANGLES, 0, mesh.tri_.count);
+        const gpu_mesh::buffer& surface = style.smooth && mesh.tri_smooth_.count ? mesh.tri_smooth_ : mesh.tri_;
+        glBindVertexArray(surface.vao);
+        glDrawArrays(GL_TRIANGLES, 0, surface.count);
         glDisable(GL_POLYGON_OFFSET_FILL);
 
         glUseProgram(line_prog_);
@@ -553,9 +741,20 @@ void renderer::draw(const gpu_mesh& mesh, const camera& cam, int x, int y, int w
             glDrawArrays(GL_LINES, 0, mesh.wire_.count);
         }
         if (style.features && mesh.feat_.count) {
-            glUniform4f(lu_.color, 1.0f, 0.58f, 0.12f, 1.f);
+            // a dark outline, then the line itself, so it reads against
+            // the surface and the wireframe
+            glUseProgram(thick_prog_);
+            glUniformMatrix4fv(tu_.proj, 1, GL_FALSE, proj.m);
+            glUniformMatrix4fv(tu_.view, 1, GL_FALSE, view.m);
+            glUniform2f(tu_.viewport, float(w), float(h));
             glBindVertexArray(mesh.feat_.vao);
-            glDrawArrays(GL_LINES, 0, mesh.feat_.count);
+            glUniform4f(tu_.color, 0.10f, 0.04f, 0.0f, 0.85f);
+            glUniform1f(tu_.width, style.feature_width + 2.f * style.feature_outline);
+            glDrawArrays(GL_TRIANGLES, 0, mesh.feat_.count);
+            glUniform4f(tu_.color, feature_color()[0], feature_color()[1], feature_color()[2], 1.f);
+            glUniform1f(tu_.width, style.feature_width);
+            glDrawArrays(GL_TRIANGLES, 0, mesh.feat_.count);
+            glUseProgram(line_prog_);
         }
 
         // degenerate triangles: outlines, then markers at their centres.

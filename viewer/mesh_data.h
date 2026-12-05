@@ -30,10 +30,6 @@ using edge_list = std::vector<std::pair<int, int>>;
 // Every undirected edge once.
 edge_list unique_edges(const mesh_data& m);
 
-// Boundary edges, and edges whose dihedral angle exceeds feature_angle
-// degrees - the same rule the remesher uses to find sharp features.
-edge_list feature_edges(const mesh_data& m, double feature_angle);
-
 struct quality_stats {
     double mean_edge_length = 0;
     double edge_length_cv = 0;    // standard deviation / mean

@@ -1,10 +1,12 @@
-// OpenGL 3.3 rendering for the viewer: an arcball camera, and flat-shaded
+// OpenGL 3.3 rendering for the viewer: an arcball camera, and flat- or smooth-shaded
 // meshes with optional wireframe and feature-edge overlays.
 #ifndef VIEWER_RENDER_H
 #define VIEWER_RENDER_H
 
 #include "gl.h"
 #include "mesh_data.h"
+
+#include <vector>
 
 namespace viewer {
 
@@ -49,6 +51,11 @@ struct camera {
     // centre the view on a point given in model coordinates (relative to
     // the mesh centre), at the given distance
     void focus(const float model_point[3], float new_distance);
+    // Keeps the orientation, re-centres on origin (the rotation pivot) and
+    // sets the distance so the given points (model coordinates, flat xyz,
+    // relative to origin) fill a viewport of the given aspect (width /
+    // height) as far as they can around that centre.
+    void fit(const std::vector<double>& coords, const double origin[3], float aspect);
 
     // model -> camera (includes the up-axis rotation)
     mat4 view() const;
@@ -78,6 +85,10 @@ public:
     // Uploads the triangles (flat shaded) and their edges. Positions are
     // stored relative to origin to keep float precision near the model.
     void set_surface(const mesh_data& m, const double origin[3]);
+    // Uploads the feature edges, and the triangles again with smooth
+    // normals: each corner's normal averages the triangles around its vertex
+    // that can be reached without crossing a feature, boundary or
+    // non-manifold edge, so creases stay sharp.
     void set_features(const mesh_data& m, const edge_list& features, const double origin[3]);
     // outlines and centre markers for each kind of degenerate triangle
     void set_degeneracies(const mesh_data& m, const degeneracy_report& report, const double origin[3]);
@@ -95,9 +106,10 @@ private:
     static void upload(buffer& b, const float* data, size_t floats, int components_per_vertex[], int attribs);
     static void free(buffer& b);
 
-    buffer tri_;   // position + normal per vertex
+    buffer tri_;         // position + face normal per corner
+    buffer tri_smooth_;  // position + smoothed normal per corner
     buffer wire_;  // GL_LINES positions
-    buffer feat_;  // GL_LINES positions
+    buffer feat_;  // GL_TRIANGLES: screen-space quads per edge (see kThickLineVs)
     buffer degen_lines_[kDegeneracyKinds];    // GL_LINES positions
     buffer degen_markers_[kDegeneracyKinds];  // GL_POINTS positions
     buffer valence_[2];                        // GL_POINTS positions: below 6, above 6
@@ -110,10 +122,16 @@ const float* degeneracy_color(degeneracy kind);
 // false) or above 6 (high = true).
 const float* valence_color(bool high);
 
+// Colour (RGB, 0-1) of feature edges.
+const float* feature_color();
+
 struct draw_style {
     float color[3] = {0.75f, 0.78f, 0.82f};
+    bool smooth = false;  // smooth normals instead of face normals
     bool wireframe = true;
     bool features = true;
+    float feature_width = 3.f;    // pixels
+    float feature_outline = 1.f;  // pixels of dark outline on each side
     bool degeneracies[kDegeneracyKinds] = {};
     float marker_size = 10.f;  // pixels
     bool valence_low = false, valence_high = false;
@@ -136,7 +154,7 @@ public:
 private:
     void draw_background(int x, int y, int w, int h);
 
-    GLuint surface_prog_ = 0, line_prog_ = 0, bg_prog_ = 0, marker_prog_ = 0;
+    GLuint surface_prog_ = 0, line_prog_ = 0, thick_prog_ = 0, bg_prog_ = 0, marker_prog_ = 0;
     GLuint bg_vao_ = 0;
     struct {
         GLint proj, view, color;
@@ -144,6 +162,9 @@ private:
     struct {
         GLint proj, view, color, size;
     } mu_{};
+    struct {
+        GLint proj, view, color, viewport, width;
+    } tu_{};
 };
 
 }  // namespace viewer

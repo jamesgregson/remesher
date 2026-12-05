@@ -69,6 +69,9 @@ public:
         }
     }
 
+    // never flip edge (a, b)
+    void fix(int a, int b) { m_fixed.insert(key(std::min(a, b), std::max(a, b))); }
+
     int run() {
         std::deque<std::pair<int, int>> queue;
         for (int t = 0; t < num_tris(); t++)
@@ -194,10 +197,14 @@ private:
 
 }  // namespace
 
-int flip_planar_edges(const std::vector<double>& coords, std::vector<int>& tris) {
+int flip_planar_edges(const std::vector<double>& coords, std::vector<int>& tris, const std::vector<int>* fixed_edges) {
     if (tris.size() % 3 != 0)
         throw std::invalid_argument("flip_planar_edges: tris must have a multiple of 3 entries");
-    return flipper(coords, tris).run();
+    flipper f(coords, tris);
+    if (fixed_edges)
+        for (size_t i = 0; i + 1 < fixed_edges->size(); i += 2)
+            f.fix((*fixed_edges)[i], (*fixed_edges)[i + 1]);
+    return f.run();
 }
 
 }  // namespace trimesh

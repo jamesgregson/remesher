@@ -8,14 +8,46 @@ namespace trimesh {
 
 struct remesher_options {
     // Desired edge length, in the same units as the input coordinates.
-    // Edges longer than twice this are split, edges shorter than half
-    // of it are collapsed.
+    // Edges longer than 4/3 of this are split, edges shorter than 4/5 of
+    // it are collapsed (unless that would leave an edge longer than 4/3).
     double target_edge_length = 1.0;
 
     // Edges whose dihedral angle (the angle between the normals of the
     // two adjacent triangles) exceeds this many degrees are treated as
     // sharp features and preserved. Boundary edges are always features.
     double feature_angle = 45.0;
+
+    // Creases closer together than the output can resolve are not kept
+    // separately. Each candidate crease is judged at the scale
+    // w = feature_strip_width times the local target edge length: from
+    // points near both ends and the middle of the edge, a straight line is
+    // walked across the surface on either side, perpendicular to it, for w.
+    // If the surface at the ends of the walks turns by less than
+    // feature_angle, the crease is a fold (often made by the unreliable
+    // normal of a needle, sliver or cap) and is dropped; if a walk crosses
+    // a sharper edge, the crease gives way to it, so a crease split over a
+    // sliver stays one line. A crease is dropped only if all its walks
+    // agree, so lines meeting at a shallow angle keep their length. A walk
+    // reaching a boundary drops the crease (the boundary is the line kept).
+    // Closed crease loops (hole rims) are kept or dropped whole, by the
+    // majority of their length. 0 disables.
+    double feature_strip_width = 0.3;
+
+    // Creases (not boundaries) smaller than min_feature_length times the
+    // local target edge length are dropped: lines with a free end shorter
+    // than that (spurs, short pieces), loops with a shorter perimeter, and
+    // groups of connected creases touching no boundary that fit in a box
+    // with a shorter diagonal (a small bump). 0 disables.
+    double min_feature_length = 1.0;
+
+    // Edits to the features found automatically, each a list of edges as
+    // pairs of indices into the input coords (as given to remesh()). Edges
+    // in added_features are always features, whatever their angle and the
+    // filters above (they must be edges of the input; others are ignored).
+    // Edges in removed_features are never creases; boundary edges are
+    // always features and cannot be removed.
+    std::vector<int> added_features;
+    std::vector<int> removed_features;
 
     // Number of split/collapse/flip + smoothing passes to perform.
     int iterations = 10;
@@ -24,11 +56,43 @@ struct remesher_options {
     bool refine_features = true;
     bool coarsen_features = true;
 
+    // Curvature-adaptive edge length: where the input curves sharply, edges
+    // are shortened so the surface normal turns by at most about this many
+    // degrees along one edge, down to target_edge_length / max_refinement.
+    // Sizes change gradually away from curved regions. 0 keeps every edge at
+    // target_edge_length.
+    double curvature_angle = 0.0;
+
+    // The largest ratio of target_edge_length to the shortest target that
+    // curvature_angle may ask for (at least 1; 1 means no refinement).
+    double max_refinement = 10.0;
+
     // Closed feature lines of the input with no junction or line end on
     // them (e.g. the rim of a hole, a closed boundary) are never coarsened
     // below this many vertices, so small holes stay round. 0 means no
     // limit; loops that start with fewer vertices are not coarsened.
     int min_loop_vertices = 8;
+
+    // Keep diagonals along the input's curvature: of the two diagonals of a
+    // quad of triangles, the one running along the direction in which the
+    // input curves less bends the surface less; the other one, across the
+    // curvature, dents it. The direction comes from the input's curvature
+    // tensor, averaged over each quad's neighbourhood. When on, no valence
+    // or balancing flip may swap a diagonal for a clearly worse aligned one
+    // (angle flips may, to repair thin triangles), and after each
+    // iteration edges are flipped to the better aligned diagonal, as long as
+    // no triangle gets an angle below align_min_angle (degrees, 0 to 60)
+    // that neither old triangle had. Where the surface curves about equally
+    // in every direction (spheres, noisy scans, flat regions), neither
+    // diagonal is preferred. A lower align_min_angle aligns more diagonals
+    // at the cost of thinner triangles.
+    bool align_diagonals = true;
+    double align_min_angle = 30.0;
+
+    // Before remeshing, merge input vertices with exactly the same
+    // coordinates (see merge_coincident_vertices()), joining patches that
+    // were exported separately so their seams are not treated as boundaries.
+    bool merge_vertices = false;
 
     // Before remeshing, flip edges between coplanar input triangles where
     // that raises the smallest angle of the pair (see flip_planar_edges()).
@@ -88,6 +152,21 @@ struct remesher_options {
 void remesh(const remesher_options& options,
             const std::vector<double>& coords, const std::vector<int>& tris,
             std::vector<double>& out_coords, std::vector<int>& out_tris);
+
+// As above, also returning the feature edges the remesher preserved, as
+// pairs of indices into out_coords: exactly the edges it treated as sharp
+// creases or boundaries, not a recomputation from the output's angles.
+void remesh(const remesher_options& options,
+            const std::vector<double>& coords, const std::vector<int>& tris,
+            std::vector<double>& out_coords, std::vector<int>& out_tris, std::vector<int>& out_features);
+
+// The feature edges the remesher finds on the input before remeshing
+// (including the options' feature edits), as pairs of indices into coords.
+// Where vertices were merged (merge_vertices), each index is the first
+// input vertex at that position. Throws as remesh() does.
+void find_feature_edges(const remesher_options& options,
+                        const std::vector<double>& coords, const std::vector<int>& tris,
+                        std::vector<int>& out_features);
 
 }  // namespace trimesh
 

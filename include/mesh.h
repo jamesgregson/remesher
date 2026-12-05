@@ -152,8 +152,10 @@ public:
     void mark_as_feature(vertex* a, vertex* b);
     bool edge_is_feature(const vertex* a, const vertex* b) const;
 
-    // Appends the mesh as flat xyz coordinates and 0-based triangle indices.
-    void get_mesh(std::vector<double>& coords, std::vector<int>& tris) const;
+    // Appends the mesh as flat xyz coordinates and 0-based triangle indices,
+    // and, if features is given, its feature edges as pairs of indices into
+    // coords (only those that are still edges of the mesh).
+    void get_mesh(std::vector<double>& coords, std::vector<int>& tris, std::vector<int>* features = nullptr) const;
 
     // Consistency checks, useful for debugging and tests.
     bool check_local_mesh(const vertex* v) const;
