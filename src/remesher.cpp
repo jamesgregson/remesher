@@ -610,6 +610,7 @@ public:
     }
 
     void run() {
+        split_long_edges();
         for (int i = 0; i < m_opts.iterations; i++) {
             if (m_opts.progress)
                 m_opts.progress(i + 1, m_opts.iterations);
@@ -622,19 +623,62 @@ public:
             if (m_opts.balance_valence)
                 balance_valence();
             // after balancing, which can leave a vertex with valence 3 or 4;
-            // valence-3 removal goes last and repeats, since removing a
-            // vertex of either kind can leave a neighbour with valence 3
-            if (m_opts.remove_valence4)
-                remove_valence4_vertices();
-            if (m_opts.remove_valence3)
-                for (int pass = 0; pass < 10 && remove_valence3_vertices() > 0; pass++) {
-                }
+            // repeated, since removing a vertex of either kind lowers its
+            // neighbours' valences and can leave one with valence 3 or 4
+            for (int pass = 0; pass < 10; pass++) {
+                const int removed4 = m_opts.remove_valence4 ? remove_valence4_vertices() : 0;
+                const int removed3 = m_opts.remove_valence3 ? remove_valence3_vertices() : 0;
+                if (removed4 + removed3 == 0)
+                    break;
+            }
             if (m_opts.align_diagonals)
                 align_diagonals();
             // last, so every vertex the connectivity passes above added or
             // reconnected is relaxed before the next iteration (and output)
             smooth();
             smooth();
+        }
+    }
+
+    // Before the first smoothing, splits edges longer than kSplitRatio
+    // times the target size until none is left or a pass splits nothing:
+    // next to triangles much larger than the target, a vertex's smoothing
+    // target is several edge lengths away and the move can fold the
+    // surface. Each pass halves every long edge once, flipping as the main
+    // pass does (valence flips before each split, then angle flips), so the
+    // halving doesn't leave fans of slivers.
+    void split_long_edges() {
+        constexpr int kMaxPasses = 64;
+        for (int pass = 0; pass < kMaxPasses; pass++) {
+            std::vector<edge> edge_list;
+            for (auto& kv : m_mesh.triangles()) {
+                const triangle* tri = kv.second;
+                for (int j = 0; j < 3; j++) {
+                    const int id0 = tri->vtx(j)->id(), id1 = tri->vtx((j + 1) % 3)->id();
+                    if (id0 < id1)
+                        edge_list.push_back(edge(id0, id1));
+                }
+            }
+            int splits = 0;
+            for (const edge& e : edge_list) {
+                vertex* a = m_mesh.find_vertex(e.first);
+                vertex* b = m_mesh.find_vertex(e.second);
+                if (!a || !b)
+                    continue;
+                triangle* t0 = m_mesh.tri_for_edge(a, b);
+                triangle* t1 = m_mesh.tri_for_edge(b, a);
+                if (!t0 || !t1)
+                    continue;
+                if (try_flip(a, b, t0, t1))
+                    continue;
+                const double limit = kSplitRatio * target_size((a->pos() + b->pos()) / 2.0);
+                if ((a->pos() - b->pos()).length_squared() > limit * limit && try_split(a, b, t0, t1))
+                    splits++;
+            }
+            if (m_opts.flip_for_angles)
+                flip_for_angles();
+            if (splits == 0)
+                break;
         }
     }
 
@@ -1886,14 +1930,17 @@ private:
     // checks of the valence-5 collapse (no inversion, no tilt past the
     // feature angle, no new crease, every angle at least
     // kValenceCollapseAngle) and has the larger smallest angle.
-    void remove_valence4_vertices() {
+    // Returns the number removed.
+    int remove_valence4_vertices() {
         std::vector<int> ids;
         for (auto& kv : m_mesh.vertices())
             if (!kv.second->is_feature() && kv.second->valence() == 4)
                 ids.push_back(kv.second->id());
+        int removed = 0;
         for (int id : ids)
             if (vertex* v = m_mesh.find_vertex(id))
-                try_remove_valence4(v);
+                removed += try_remove_valence4(v) ? 1 : 0;
+        return removed;
     }
 
     bool try_remove_valence4(vertex* v) {
@@ -2386,8 +2433,13 @@ private:
             if (is_degenerate(curnrm, b->pos(), t1->pos(), t2->pos()))
                 curnrm = ring;  // no reliable orientation of its own
             // turning over is never allowed; tilting is (a tilt limit here
-            // blocks collapses that clear slivers on curved CAD parts)
+            // blocks collapses that clear slivers on curved CAD parts),
+            // except for a triangle hinged on a feature edge: tilting it
+            // past the feature angle flattens or folds that crease, and a
+            // later collapse along the crease can then drop it
             if (newnrm.dot(curnrm) <= 0.0)
+                return;
+            if (m_mesh.edge_is_feature(t1, t2) && !keeps_orientation(curnrm, newnrm))
                 return;
             new_min = std::min(new_min, min_triangle_angle(a->pos(), t1->pos(), t2->pos()));
             // b's edges move to a; none may come out long enough to split

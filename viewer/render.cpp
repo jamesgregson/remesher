@@ -1,6 +1,7 @@
 #include "render.h"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -80,18 +81,35 @@ void main() {
 }
 )";
 
+// Lines and markers carry the normals of the (up to two) triangles they lie
+// on. v_front is 1 when both face the camera; with u_back_only set, those
+// are discarded, so only what lies on visible back faces is drawn. Zero
+// normals (no triangle, or a zero-area one) never count as facing it.
 const char* kLineVs = R"(
 #version 330 core
 layout(location=0) in vec3 a_pos;
+layout(location=1) in vec3 a_n0;
+layout(location=2) in vec3 a_n1;
 uniform mat4 u_proj, u_view;
-void main() { gl_Position = u_proj * u_view * vec4(a_pos, 1.0); }
+out float v_front;
+void main() {
+    vec4 e = u_view * vec4(a_pos, 1.0);
+    bool f0 = dot(mat3(u_view) * a_n0, -e.xyz) > 0.0, f1 = dot(mat3(u_view) * a_n1, -e.xyz) > 0.0;
+    v_front = f0 && f1 ? 1.0 : 0.0;
+    gl_Position = u_proj * e;
+}
 )";
 
 const char* kLineFs = R"(
 #version 330 core
 uniform vec4 u_color;
+uniform int u_back_only;
+in float v_front;
 out vec4 frag;
-void main() { frag = u_color; }
+void main() {
+    if (u_back_only != 0 && v_front > 0.5) discard;
+    frag = u_color;
+}
 )";
 
 // Lines of a given width in pixels, as screen-space quads (core profile
@@ -106,11 +124,16 @@ const char* kThickLineVs = R"(
 layout(location=0) in vec3 a_pos;
 layout(location=1) in vec3 a_other;
 layout(location=2) in float a_side;
+layout(location=3) in vec3 a_n0;
+layout(location=4) in vec3 a_n1;
 uniform mat4 u_proj, u_view;
 uniform vec2 u_viewport;  // pixels
 uniform float u_width;    // pixels
+out float v_front;
 void main() {
     vec4 e = u_view * vec4(a_pos, 1.0);
+    bool f0 = dot(mat3(u_view) * a_n0, -e.xyz) > 0.0, f1 = dot(mat3(u_view) * a_n1, -e.xyz) > 0.0;
+    v_front = f0 && f1 ? 1.0 : 0.0;
     // the world size of one pixel at this depth
     float pixel = 2.0 * max(-e.z, 0.0) / (u_proj[1][1] * u_viewport.y);
     e.xyz -= normalize(e.xyz) * pixel * u_width;
@@ -131,10 +154,16 @@ void main() {
 const char* kMarkerVs = R"(
 #version 330 core
 layout(location=0) in vec3 a_pos;
+layout(location=1) in vec3 a_n0;
+layout(location=2) in vec3 a_n1;
 uniform mat4 u_proj, u_view;
 uniform float u_size;
+out float v_front;
 void main() {
-    gl_Position = u_proj * u_view * vec4(a_pos, 1.0);
+    vec4 e = u_view * vec4(a_pos, 1.0);
+    bool f0 = dot(mat3(u_view) * a_n0, -e.xyz) > 0.0, f1 = dot(mat3(u_view) * a_n1, -e.xyz) > 0.0;
+    v_front = f0 && f1 ? 1.0 : 0.0;
+    gl_Position = u_proj * e;
     gl_PointSize = u_size;
 }
 )";
@@ -142,8 +171,11 @@ void main() {
 const char* kMarkerFs = R"(
 #version 330 core
 uniform vec4 u_color;
+uniform int u_back_only;
+in float v_front;
 out vec4 frag;
 void main() {
+    if (u_back_only != 0 && v_front > 0.5) discard;
     float r = length(gl_PointCoord - vec2(0.5)) * 2.0;
     if (r > 1.0) discard;
     vec3 rgb = r > 0.7 ? vec3(0.05) : u_color.rgb;
@@ -215,12 +247,54 @@ void push_point(std::vector<float>& out, const mesh_data& m, int v, const double
     for (int k = 0; k < 3; k++) out.push_back(float(m.coords[3 * v + k] - origin[k]));
 }
 
+// unit normal of triangle t; zero if it has no area
+std::array<float, 3> triangle_normal(const mesh_data& m, int t) {
+    const double* p[3];
+    for (int c = 0; c < 3; c++) p[c] = &m.coords[3 * size_t(m.tris[3 * size_t(t) + size_t(c)])];
+    const double u[3] = {p[1][0] - p[0][0], p[1][1] - p[0][1], p[1][2] - p[0][2]};
+    const double w[3] = {p[2][0] - p[0][0], p[2][1] - p[0][1], p[2][2] - p[0][2]};
+    const double n[3] = {u[1] * w[2] - u[2] * w[1], u[2] * w[0] - u[0] * w[2], u[0] * w[1] - u[1] * w[0]};
+    const double l = std::sqrt(n[0] * n[0] + n[1] * n[1] + n[2] * n[2]);
+    if (!(l > 0)) return {0.f, 0.f, 0.f};
+    return {float(n[0] / l), float(n[1] / l), float(n[2] / l)};
+}
+
+// The normals of the first two triangles at each edge (the same one twice
+// at a boundary edge), keyed by vertex pair, smaller first.
+using edge_normals = std::unordered_map<std::uint64_t, std::array<std::array<float, 3>, 2>>;
+std::uint64_t pair_key(int a, int b) {
+    if (a > b) std::swap(a, b);
+    return (std::uint64_t(std::uint32_t(a)) << 32) | std::uint32_t(b);
+}
+edge_normals find_edge_normals(const mesh_data& m) {
+    edge_normals out;
+    std::unordered_map<std::uint64_t, int> seen;
+    for (int t = 0; t < m.num_triangles(); t++) {
+        const std::array<float, 3> n = triangle_normal(m, t);
+        for (int c = 0; c < 3; c++) {
+            const std::uint64_t k = pair_key(m.tris[3 * size_t(t) + size_t(c)], m.tris[3 * size_t(t) + size_t((c + 1) % 3)]);
+            const int count = seen[k]++;
+            if (count == 0) out[k] = {n, n};
+            else if (count == 1) out[k][1] = n;
+        }
+    }
+    return out;
+}
+
+std::array<std::array<float, 3>, 2> normals_of(const edge_normals& normals, int a, int b) {
+    const auto it = normals.find(pair_key(a, b));
+    if (it == normals.end()) return {};
+    return it->second;
+}
+
 // six corners (two triangles) per edge for kThickLineVs: position, the
-// other endpoint, side
-std::vector<float> thick_line_vertices(const mesh_data& m, const edge_list& edges, const double origin[3]) {
+// other endpoint, side, the two face normals
+std::vector<float> thick_line_vertices(const mesh_data& m, const edge_list& edges, const edge_normals& normals,
+                                       const double origin[3]) {
     std::vector<float> v;
-    v.reserve(edges.size() * 6 * 7);
+    v.reserve(edges.size() * 6 * 13);
     for (auto& e : edges) {
+        const auto n = normals_of(normals, e.first, e.second);
         float a[3], b[3];
         for (int k = 0; k < 3; k++) {
             a[k] = float(m.coords[3 * size_t(e.first) + size_t(k)] - origin[k]);
@@ -229,7 +303,8 @@ std::vector<float> thick_line_vertices(const mesh_data& m, const edge_list& edge
         // the other endpoint's perpendicular points the opposite way, so its
         // side +1 lies beside this end's side -1
         auto corner = [&](const float* p, const float* q, float side) {
-            v.insert(v.end(), {p[0], p[1], p[2], q[0], q[1], q[2], side});
+            v.insert(v.end(), {p[0], p[1], p[2], q[0], q[1], q[2], side, n[0][0], n[0][1], n[0][2], n[1][0],
+                               n[1][1], n[1][2]});
         };
         corner(a, b, 1.f), corner(a, b, -1.f), corner(b, a, 1.f);
         corner(a, b, 1.f), corner(b, a, 1.f), corner(b, a, -1.f);
@@ -237,12 +312,22 @@ std::vector<float> thick_line_vertices(const mesh_data& m, const edge_list& edge
     return v;
 }
 
-std::vector<float> line_vertices(const mesh_data& m, const edge_list& edges, const double origin[3]) {
+// a point followed by two normals
+void push_point(std::vector<float>& out, const mesh_data& m, int v, const std::array<std::array<float, 3>, 2>& n,
+                const double origin[3]) {
+    push_point(out, m, v, origin);
+    out.insert(out.end(), {n[0][0], n[0][1], n[0][2], n[1][0], n[1][1], n[1][2]});
+}
+
+// GL_LINES: position and the two face normals per end
+std::vector<float> line_vertices(const mesh_data& m, const edge_list& edges, const edge_normals& normals,
+                                 const double origin[3]) {
     std::vector<float> v;
-    v.reserve(edges.size() * 6);
+    v.reserve(edges.size() * 18);
     for (auto& e : edges) {
-        push_point(v, m, e.first, origin);
-        push_point(v, m, e.second, origin);
+        const auto n = normals_of(normals, e.first, e.second);
+        push_point(v, m, e.first, n, origin);
+        push_point(v, m, e.second, n, origin);
     }
     return v;
 }
@@ -593,35 +678,38 @@ void gpu_mesh::set_surface(const mesh_data& m, const double origin[3]) {
     int tri_components[] = {3, 3};
     upload(tri_, v.data(), v.size(), tri_components, 2);
 
-    const std::vector<float> w = line_vertices(m, unique_edges(m), origin);
-    int line_components[] = {3};
-    upload(wire_, w.data(), w.size(), line_components, 1);
+    const std::vector<float> w = line_vertices(m, unique_edges(m), find_edge_normals(m), origin);
+    int line_components[] = {3, 3, 3};
+    upload(wire_, w.data(), w.size(), line_components, 3);
 }
 
 void gpu_mesh::set_features(const mesh_data& m, const edge_list& features, const double origin[3]) {
-    const std::vector<float> f = thick_line_vertices(m, features, origin);
-    int thick_components[] = {3, 3, 1};
-    upload(feat_, f.data(), f.size(), thick_components, 3);
+    const std::vector<float> f = thick_line_vertices(m, features, find_edge_normals(m), origin);
+    int thick_components[] = {3, 3, 1, 3, 3};
+    upload(feat_, f.data(), f.size(), thick_components, 5);
     const std::vector<float> s = smooth_vertices(m, features, origin);
     int tri_components[] = {3, 3};
     upload(tri_smooth_, s.data(), s.size(), tri_components, 2);
 }
 
 void gpu_mesh::set_degeneracies(const mesh_data& m, const degeneracy_report& report, const double origin[3]) {
-    int components[] = {3};
+    int components[] = {3, 3, 3};
     for (int k = 0; k < kDegeneracyKinds; k++) {
         std::vector<float> lines, markers;
         for (int t : report.tris[k]) {
+            const std::array<float, 3> fn = triangle_normal(m, t);
+            const std::array<std::array<float, 3>, 2> n = {fn, fn};
             double centre[3] = {0, 0, 0};
             for (int c = 0; c < 3; c++) {
-                push_point(lines, m, m.tris[3 * t + c], origin);
-                push_point(lines, m, m.tris[3 * t + (c + 1) % 3], origin);
+                push_point(lines, m, m.tris[3 * t + c], n, origin);
+                push_point(lines, m, m.tris[3 * t + (c + 1) % 3], n, origin);
                 for (int i = 0; i < 3; i++) centre[i] += m.coords[3 * m.tris[3 * t + c] + i] / 3.0;
             }
             for (int i = 0; i < 3; i++) markers.push_back(float(centre[i] - origin[i]));
+            markers.insert(markers.end(), {fn[0], fn[1], fn[2], fn[0], fn[1], fn[2]});
         }
-        upload(degen_lines_[k], lines.data(), lines.size(), components, 1);
-        upload(degen_markers_[k], markers.data(), markers.size(), components, 1);
+        upload(degen_lines_[k], lines.data(), lines.size(), components, 3);
+        upload(degen_markers_[k], markers.data(), markers.size(), components, 3);
     }
 }
 
@@ -681,13 +769,14 @@ bool renderer::init() {
     if (!surface_prog_ || !line_prog_ || !thick_prog_ || !bg_prog_ || !marker_prog_) return false;
     tu_ = {glGetUniformLocation(thick_prog_, "u_proj"), glGetUniformLocation(thick_prog_, "u_view"),
            glGetUniformLocation(thick_prog_, "u_color"), glGetUniformLocation(thick_prog_, "u_viewport"),
-           glGetUniformLocation(thick_prog_, "u_width")};
+           glGetUniformLocation(thick_prog_, "u_width"), glGetUniformLocation(thick_prog_, "u_back_only")};
     mu_ = {glGetUniformLocation(marker_prog_, "u_proj"), glGetUniformLocation(marker_prog_, "u_view"),
-           glGetUniformLocation(marker_prog_, "u_color"), glGetUniformLocation(marker_prog_, "u_size")};
+           glGetUniformLocation(marker_prog_, "u_color"), glGetUniformLocation(marker_prog_, "u_size"),
+           glGetUniformLocation(marker_prog_, "u_back_only")};
     su_ = {glGetUniformLocation(surface_prog_, "u_proj"), glGetUniformLocation(surface_prog_, "u_view"),
-           glGetUniformLocation(surface_prog_, "u_color")};
+           glGetUniformLocation(surface_prog_, "u_color"), -1};
     lu_ = {glGetUniformLocation(line_prog_, "u_proj"), glGetUniformLocation(line_prog_, "u_view"),
-           glGetUniformLocation(line_prog_, "u_color")};
+           glGetUniformLocation(line_prog_, "u_color"), glGetUniformLocation(line_prog_, "u_back_only")};
     glGenVertexArrays(1, &bg_vao_);  // empty: the background reads only gl_VertexID
     return true;
 }
@@ -720,6 +809,10 @@ void renderer::draw(const gpu_mesh& mesh, const camera& cam, int x, int y, int w
         glDepthFunc(GL_LEQUAL);
         glEnable(GL_POLYGON_OFFSET_FILL);
         glPolygonOffset(1.f, 1.f);
+        if (style.back_faces_only) {
+            glEnable(GL_CULL_FACE);
+            glCullFace(GL_FRONT);
+        }
         glUseProgram(surface_prog_);
         glUniformMatrix4fv(su_.proj, 1, GL_FALSE, proj.m);
         glUniformMatrix4fv(su_.view, 1, GL_FALSE, view.m);
@@ -728,10 +821,13 @@ void renderer::draw(const gpu_mesh& mesh, const camera& cam, int x, int y, int w
         glBindVertexArray(surface.vao);
         glDrawArrays(GL_TRIANGLES, 0, surface.count);
         glDisable(GL_POLYGON_OFFSET_FILL);
+        glDisable(GL_CULL_FACE);
 
+        const int back_only = style.back_faces_only ? 1 : 0;
         glUseProgram(line_prog_);
         glUniformMatrix4fv(lu_.proj, 1, GL_FALSE, proj.m);
         glUniformMatrix4fv(lu_.view, 1, GL_FALSE, view.m);
+        glUniform1i(lu_.back_only, back_only);
         glEnable(GL_BLEND);
         glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
         glDepthMask(GL_FALSE);
@@ -747,6 +843,7 @@ void renderer::draw(const gpu_mesh& mesh, const camera& cam, int x, int y, int w
             glUniformMatrix4fv(tu_.proj, 1, GL_FALSE, proj.m);
             glUniformMatrix4fv(tu_.view, 1, GL_FALSE, view.m);
             glUniform2f(tu_.viewport, float(w), float(h));
+            glUniform1i(tu_.back_only, back_only);
             glBindVertexArray(mesh.feat_.vao);
             glUniform4f(tu_.color, 0.10f, 0.04f, 0.0f, 0.85f);
             glUniform1f(tu_.width, style.feature_width + 2.f * style.feature_outline);
@@ -772,6 +869,7 @@ void renderer::draw(const gpu_mesh& mesh, const camera& cam, int x, int y, int w
         glUniformMatrix4fv(mu_.proj, 1, GL_FALSE, proj.m);
         glUniformMatrix4fv(mu_.view, 1, GL_FALSE, view.m);
         glUniform1f(mu_.size, style.marker_size);
+        glUniform1i(mu_.back_only, back_only);
         for (int pass = 0; pass < 2; pass++) {
             glDepthFunc(pass == 0 ? GL_GREATER : GL_LEQUAL);
             for (int k = 0; k < kDegeneracyKinds; k++) {

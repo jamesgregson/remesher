@@ -139,6 +139,7 @@ struct view_overlays {
     bool features = true;
     bool degeneracy[kDegeneracyKinds] = {true, true, true, true};
     bool valence[2] = {false, false};  // below 6, above 6
+    bool back_faces_only = false;      // cull front faces to see inside
 };
 
 struct app_state {
@@ -157,7 +158,8 @@ struct app_state {
     gpu_mesh output_gpu;
 
     // overlays drawn on each view, set from its pop-over: 0 input, 1 remeshed
-    view_overlays overlays[2];
+    // The input starts with zero-area caps, thin caps and needles hidden.
+    view_overlays overlays[2] = {{true, {true, false, false, false}}, {}};
 
     // hand edits to the input's features, as canonical vertex pairs (see
     // feature_editor), passed to the remesher as added_features and
@@ -716,6 +718,11 @@ void open_overlay_popover(slikui::Context& ctx, app_state& st, int v, slikui::Wi
         row.add<slikui::Label>(count(int((k == 0 ? valence.low : valence.high).size())))
             .set_color(ctx.theme().text_dim);
     }
+    panel->add<slikui::Checkbox>("Back faces only (see inside)", o.back_faces_only)
+        .on_change([&o, changed](bool b) {
+            o.back_faces_only = b;
+            changed();
+        });
     ctx.push_popup(std::move(panel), anchor, slikui::PopupDir::Below);
 }
 
@@ -1353,6 +1360,7 @@ int main(int argc, char** argv) {
             s->valence_low = o.valence[0];
             s->valence_high = o.valence[1];
             s->valence_marker_size = 7.f * scale;
+            s->back_faces_only = o.back_faces_only;
         }
         const draw_style &in_style = styles[0], &out_style = styles[1];
         switch (st.mode) {

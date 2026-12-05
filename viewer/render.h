@@ -108,10 +108,10 @@ private:
 
     buffer tri_;         // position + face normal per corner
     buffer tri_smooth_;  // position + smoothed normal per corner
-    buffer wire_;  // GL_LINES positions
+    buffer wire_;  // GL_LINES: position, two face normals
     buffer feat_;  // GL_TRIANGLES: screen-space quads per edge (see kThickLineVs)
-    buffer degen_lines_[kDegeneracyKinds];    // GL_LINES positions
-    buffer degen_markers_[kDegeneracyKinds];  // GL_POINTS positions
+    buffer degen_lines_[kDegeneracyKinds];    // GL_LINES: position, the face normal twice
+    buffer degen_markers_[kDegeneracyKinds];  // GL_POINTS: position, the face normal twice
     buffer valence_[2];                        // GL_POINTS positions: below 6, above 6
 };
 
@@ -136,6 +136,9 @@ struct draw_style {
     float marker_size = 10.f;  // pixels
     bool valence_low = false, valence_high = false;
     float valence_marker_size = 7.f;  // pixels
+    // draw only back faces, and only the lines and markers on them, to see
+    // inside the mesh
+    bool back_faces_only = false;
 };
 
 class renderer {
@@ -157,13 +160,13 @@ private:
     GLuint surface_prog_ = 0, line_prog_ = 0, thick_prog_ = 0, bg_prog_ = 0, marker_prog_ = 0;
     GLuint bg_vao_ = 0;
     struct {
-        GLint proj, view, color;
+        GLint proj, view, color, back_only;
     } su_{}, lu_{};
     struct {
-        GLint proj, view, color, size;
+        GLint proj, view, color, size, back_only;
     } mu_{};
     struct {
-        GLint proj, view, color, viewport, width;
+        GLint proj, view, color, viewport, width, back_only;
     } tu_{};
 };
 
