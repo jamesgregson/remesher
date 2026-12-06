@@ -11,11 +11,11 @@
 #include <string>
 #include <vector>
 
-#include "mesh.h"
-#include "merge_vertices.h"
-#include "obj_io.h"
-#include "planar_flip.h"
-#include "remesher.h"
+#include "remesher/mesh.h"
+#include "remesher/merge_vertices.h"
+#include "remesher/obj_io.h"
+#include "remesher/planar_flip.h"
+#include "remesher/remesher.h"
 
 using namespace trimesh;
 
@@ -141,7 +141,7 @@ void test_cube_preserves_features() {
 
 void test_sample_mesh_is_deterministic_and_manifold() {
     tri_mesh in;
-    load_obj(std::string(MESH_DIR) + "/lever_arm.obj", in.coords, in.tris);
+    load_obj(std::string(MESH_DIR) + "/axis_end.obj", in.coords, in.tris);
 
     double lo = in.coords[0], hi = in.coords[0];
     for (size_t i = 0; i < in.coords.size(); i += 3) {

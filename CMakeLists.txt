@@ -14,34 +14,15 @@ set(CMAKE_RUNTIME_OUTPUT_DIRECTORY         ${CMAKE_SOURCE_DIR}/bin)
 set(CMAKE_RUNTIME_OUTPUT_DIRECTORY_DEBUG   ${CMAKE_SOURCE_DIR}/bin)
 set(CMAKE_RUNTIME_OUTPUT_DIRECTORY_RELEASE ${CMAKE_SOURCE_DIR}/bin)
 
-# header-only helpers vendored from https://github.com/jamesgregson/utilities
+# command line helpers vendored from https://github.com/jamesgregson/utilities
 add_library(utilities INTERFACE)
 target_include_directories(utilities SYSTEM INTERFACE ${CMAKE_SOURCE_DIR}/third_party/utilities/include)
 
-# remeshing library
-add_library(remesher_lib STATIC
-  src/mesh.cpp
-  src/obj_io.cpp
-  src/cap_removal.cpp
-  src/merge_vertices.cpp
-  src/planar_flip.cpp
-  src/remesher.cpp
-  include/cap_removal.h
-  include/mesh.h
-  include/merge_vertices.h
-  include/obj_io.h
-  include/remesher.h
-)
-target_include_directories(remesher_lib PUBLIC ${CMAKE_SOURCE_DIR}/include)
-target_link_libraries(remesher_lib PUBLIC utilities)
-target_compile_options(remesher_lib PRIVATE
-  $<$<CXX_COMPILER_ID:GNU,Clang,AppleClang>:-Wall -Wextra>
-  $<$<CXX_COMPILER_ID:MSVC>:/W4>
-)
+add_subdirectory(remesher)
 
 # command line tool
-add_executable(remesher src/main.cpp)
-target_link_libraries(remesher PRIVATE remesher_lib)
+add_executable(remesher apps/cli/main.cpp)
+target_link_libraries(remesher PRIVATE remesher_lib utilities)
 
 # interactive viewer (needs GLFW and system OpenGL; slikui is vendored)
 option(REMESHER_BUILD_VIEWER "Build the interactive remesher_viewer" ON)
@@ -53,10 +34,10 @@ if(REMESHER_BUILD_VIEWER)
     message(STATUS "remesher_viewer is only set up for macOS and Linux - skipping")
   else()
     add_executable(remesher_viewer
-      viewer/feature_edit.cpp
-      viewer/main.cpp
-      viewer/mesh_data.cpp
-      viewer/render.cpp
+      apps/viewer/feature_edit.cpp
+      apps/viewer/main.cpp
+      apps/viewer/mesh_data.cpp
+      apps/viewer/render.cpp
     )
     # slikui needs C++20; the library itself stays C++17
     target_compile_features(remesher_viewer PRIVATE cxx_std_20)
@@ -83,7 +64,7 @@ if(BUILD_TESTING)
   add_test(NAME remesher_tests COMMAND remesher_tests)
 
   add_test(NAME cli_remesh
-           COMMAND remesher -input ${CMAKE_SOURCE_DIR}/meshes/lever_arm.obj
+           COMMAND remesher -input ${CMAKE_SOURCE_DIR}/meshes/axis_end.obj
                             -output ${CMAKE_BINARY_DIR}/cli_remesh_out.obj -iters 2)
   add_test(NAME cli_missing_arguments COMMAND remesher)
   add_test(NAME cli_missing_input_file

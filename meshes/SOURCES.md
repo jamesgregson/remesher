@@ -1,39 +1,63 @@
 # Mesh sources
 
-Most models in this folder are CAD parts. The following were added as extra test cases from public research collections; see the linked repositories for each model's original source and terms of use.
+## Original models
 
-| File | Source | Why it is here |
-|---|---|---|
-| `fandisk.obj` | [common-3d-test-models](https://github.com/alecjacobson/common-3d-test-models) | standard benchmark for sharp-feature preservation |
-| `rocker_arm.obj` | [common-3d-test-models](https://github.com/alecjacobson/common-3d-test-models) (`rocker-arm.obj`) | smooth CAD part with creases, genus 1 |
-| `beetle.obj` | [common-3d-test-models](https://github.com/alecjacobson/common-3d-test-models) | two components, open boundaries, non-manifold edges |
-| `teapot.obj` | [common-3d-test-models](https://github.com/alecjacobson/common-3d-test-models) | four separate open patches |
-| `max_planck.obj` | [common-3d-test-models](https://github.com/alecjacobson/common-3d-test-models) (`max-planck.obj`) | large scanned surface with an open boundary |
-| `screwdriver.obj` | [libigl-tutorial-data](https://github.com/libigl/libigl-tutorial-data) (`screwdriver.off`) | closed part with sharp and smooth regions |
-| `camelhead.obj` | [libigl-tutorial-data](https://github.com/libigl/libigl-tutorial-data) (`camelhead.off`) | organic surface with an open boundary |
-| `fertility.obj` | [libigl-tutorial-data](https://github.com/libigl/libigl-tutorial-data) (`fertility.off`) | organic, genus 4 |
-| `knight.obj` | [libigl-tutorial-data](https://github.com/libigl/libigl-tutorial-data) (`decimated-knight.off`) | small closed organic mesh |
-| `arm.obj` | [libigl-tutorial-data](https://github.com/libigl/libigl-tutorial-data) | closed organic mesh |
-| `spot.obj` | [common-3d-test-models](https://github.com/alecjacobson/common-3d-test-models) | closed organic mesh |
-| `cheburashka.obj` | [common-3d-test-models](https://github.com/alecjacobson/common-3d-test-models) | closed organic mesh |
-| `homer.obj` | [common-3d-test-models](https://github.com/alecjacobson/common-3d-test-models) | closed organic mesh |
-| `armadillo.obj` | [CGAL Data/data/meshes](https://github.com/CGAL/cgal/tree/master/Data/data/meshes) (`armadillo.off`) | closed organic mesh |
-| `elephant.obj` | CGAL (`elephant.off`) | closed organic, genus 3 |
-| `dino.obj` | CGAL (`dino.off`) | closed organic mesh |
-| `femur.obj` | CGAL (`femur.off`) | closed organic, genus 2 |
-| `hand.obj` | CGAL (`hand.off`) | closed organic mesh |
-| `joint.obj` | CGAL (`joint.off`) | CAD, genus 2, many slivers |
-| `part.obj` | CGAL (`part.off`) | small CAD part |
-| `pinion.obj` | CGAL (`pinion.off`) | CAD gear, genus 1 |
-| `rotor.obj` | CGAL (`rotor.off`) | CAD, genus 1 |
-| `spool.obj` | CGAL (`spool.off`) | CAD part |
-| `dragknob.obj` | CGAL (`dragknob.off`) | small CAD part |
-| `couplingdown.obj` | CGAL (`couplingdown.off`) | CAD, genus 9 |
-| `anchor.obj` | CGAL (`anchor.off`) | CAD, genus 4, almost all triangles thin |
-| `turbine.obj` | CGAL (`turbine.off`) | CAD, genus 11 |
-| `cheese.obj` | CGAL (`cheese.off`) | CAD-like block, genus 133 |
+The following models are © James Gregson and licensed under [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/):
 
-The models from `knight.obj` onward were checked before they were added: each one is closed, manifold, a single consistently oriented component, has no zero-area triangles and does not intersect itself. The CGAL repository is GPL/LGPL and does not state a license for each model.
+- `9x1_ratio_plate.obj`
+- `anti_backlash_nut.obj`
+- `axis_end.obj`
+- `bearing_plate_608.obj`
+- `cap_thing.obj`: close loops of degenerate features
+- `carriage.obj`
+- `chain_fixed.obj`: sharp points and very short feature edges
+- `core_xy_axis_end.obj`
+- `cruel.obj`: messy fillets next to features
+- `delta_arm2.obj`
+- `delta_arm_base.obj`
+- `delta_arm_end_effector.obj`
+- `delta_robot_linear_axis.obj`: zero area triangles, very close features
+- `dog-leg-puller.obj`
+- `dog-leg-servo-bracket.obj`
+- `dog-leg2.obj`
+- `dog-lower-leg.obj`
+- `dog-rocker.obj`
+- `dog-thigh.obj`
+- `gear2.obj`
+- `hub.obj`
+- `phone_mount.obj`
+- `shaft_support_8mm.obj`
+- `u_joint_link.obj`
+- `webcam_housing.obj`
+
+## Stanford models
+
+From the [Stanford 3D Scanning Repository](https://graphics.stanford.edu/data/3Dscanrep/) (Stanford University Computer Graphics Laboratory). Stanford permits their use for research; see the repository for its terms.
+
+- `bunny.obj`: the Stanford Bunny.
+- `dragon_remeshed_low.obj`: the Stanford Dragon remeshed with Alpha Wrap
+
+## Research collections
+
+The following were added as extra test cases from public research collections. Neither collection states a license for its models; each model is attributed below to its original source as the collection gives it.
+
+| File | Collection | Original source | Why it is here |
+|---|---|---|---|
+| `fandisk.obj` | [common-3d-test-models](https://github.com/alecjacobson/common-3d-test-models) | Pratt & Whitney / Hugues Hoppe | standard benchmark for sharp-feature preservation |
+| `rocker_arm.obj` | [common-3d-test-models](https://github.com/alecjacobson/common-3d-test-models) (`rocker-arm.obj`) | INRIA | smooth CAD part with creases, genus 1 |
+| `beetle.obj` | [common-3d-test-models](https://github.com/alecjacobson/common-3d-test-models) | Ivan Sutherland | two components, open boundaries, non-manifold edges |
+| `teapot.obj` | [common-3d-test-models](https://github.com/alecjacobson/common-3d-test-models) | Martin Newell | four separate open patches |
+| `max_planck.obj` | [common-3d-test-models](https://github.com/alecjacobson/common-3d-test-models) (`max-planck.obj`) | Max Planck Institute | large scanned surface with an open boundary |
+| `screwdriver.obj` | [libigl-tutorial-data](https://github.com/libigl/libigl-tutorial-data) (`screwdriver.off`) | unknown | closed part with sharp and smooth regions |
+| `camelhead.obj` | [libigl-tutorial-data](https://github.com/libigl/libigl-tutorial-data) (`camelhead.off`) | Sorkine and Cohen-Or, "Least-squares Meshes", 2004 | organic surface with an open boundary |
+| `fertility.obj` | [libigl-tutorial-data](https://github.com/libigl/libigl-tutorial-data) (`fertility.off`) | AIM@SHAPE repository | organic, genus 4 |
+| `knight.obj` | [libigl-tutorial-data](https://github.com/libigl/libigl-tutorial-data) (`decimated-knight.off`) | Cosmic Blobs (via Ilya Baran's autorigging data) | small closed organic mesh |
+| `arm.obj` | [libigl-tutorial-data](https://github.com/libigl/libigl-tutorial-data) | unknown | closed organic mesh |
+| `spot.obj` | [common-3d-test-models](https://github.com/alecjacobson/common-3d-test-models) | Keenan Crane | closed organic mesh |
+| `cheburashka.obj` | [common-3d-test-models](https://github.com/alecjacobson/common-3d-test-models) | Ilya Baran (unconfirmed) | closed organic mesh |
+| `homer.obj` | [common-3d-test-models](https://github.com/alecjacobson/common-3d-test-models) | unknown (via Pierre Alliez) | closed organic mesh |
+
+The models from `knight.obj` onward were checked before they were added: each one is closed, manifold, a single consistently oriented component, has no zero-area triangles and does not intersect itself.
 
 The files were converted to triangle-only OBJ (OFF converted, polygons fan-triangulated, texture and normal data dropped); geometry is unchanged.
 
