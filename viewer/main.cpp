@@ -223,6 +223,7 @@ struct app_state {
     bool wireframe = true;
     bool smooth_shading = false;
     bool auto_remesh = true;
+    bool show_quality = true;  // the quality overlay in the view (toggled from either layers pop-over)
     camera cam;
 
     // work in flight
@@ -529,6 +530,7 @@ std::string poll_jobs(app_state& st) {
     for (size_t i = 0; i + 1 < r.features.size(); i += 2) st.output_features.emplace_back(r.features[i], r.features[i + 1]);
     st.output_seconds = r.seconds;
     st.output_quality = compute_quality(st.output);
+    st.show_quality = true;  // each finished remesh shows the quality overlay again
     st.output_gpu.set_surface(st.output, st.box.center);
     st.degeneracies_dirty = true;
     st.features_dirty = true;
@@ -646,6 +648,7 @@ public:
     slikui::Widget* hint = nullptr;
     slikui::Widget* caption_left = nullptr;
     slikui::Widget* caption_right = nullptr;
+    slikui::Widget* quality = nullptr;  // quality stats and histogram, bottom right
     // buttons opening each view's overlay pop-over: 0 input, 1 remeshed
     slikui::Widget* overlay_button[2] = {};
     // a left click (press and release without dragging) on the input's
@@ -673,6 +676,12 @@ public:
             hint->arrange({inner.x, inner.bottom() - s.h, s.w, s.h});
         }
         const bool split = st && st->mode == view_mode::compare;
+        if (quality) {
+            quality->visible = st && st->show_quality;
+            const float hint_h = hint ? hint->bounds.h + 8.f : 0.f;
+            const slikui::Size s = quality->measure(slikui::Constraints::loose({inner.w, inner.h - hint_h}));
+            quality->arrange({inner.right() - s.w, inner.bottom() - hint_h - s.h, s.w, s.h});
+        }
         if (caption_left) {
             const slikui::Size s = caption_left->measure(slikui::Constraints::loose({inner.w, inner.h}));
             caption_left->arrange({inner.x, inner.y, s.w, s.h});
@@ -807,6 +816,91 @@ private:
     slikui::Color color_;
 };
 
+// The quality overlay is drawn at 75% of the panel's sizes; slikui's Table
+// and Plot have fixed row heights and fonts, so it uses these instead.
+constexpr float kQualityScale = 0.75f;
+
+// A label of fixed width (text aligned within it), for table columns.
+class cell_label : public slikui::Label {
+public:
+    cell_label(std::string text, float width) : slikui::Label(std::move(text)), width_(width) {}
+    slikui::Size measure(const slikui::Constraints& c) override {
+        const slikui::Size s = Label::measure(slikui::Constraints::loose({width_, slikui::kInfinite}));
+        return c.clamp({width_, s.h});
+    }
+    bool stretch_cross() const override { return false; }
+    const char* widget_type() const override { return "CellLabel"; }
+
+private:
+    float width_;
+};
+
+// Histogram of the smallest angle per triangle, 0 to 60 degrees: bars for
+// the remeshed mesh, a line for the input (both % of triangles per bin).
+class angle_histogram : public slikui::Widget {
+public:
+    std::vector<float> bars, line;
+    float ymax = 10.f;
+    slikui::Color bar_color, line_color;
+
+    slikui::Size measure(const slikui::Constraints& c) override {
+        return c.clamp({288.f * kQualityScale, 90.f * kQualityScale});
+    }
+    bool stretch_cross() const override { return false; }
+    void paint(const slikui::PaintEnv& env) const override {
+        env.list.rect(bounds, slikui::Color(255, 255, 255, 14), 3.f);
+        const float x0 = bounds.x + 3, x1 = bounds.right() - 3, y0 = bounds.y + 3, y1 = bounds.bottom() - 3;
+        for (int k = 1; k < 3; k++) {
+            const float y = y1 - (y1 - y0) * k / 3.f;
+            env.list.line({x0, y}, {x1, y}, slikui::Color(255, 255, 255, 20), 1.f);
+        }
+        const float n = float(quality_stats::kBins);
+        auto X = [&](float b) { return x0 + (x1 - x0) * b / n; };
+        auto Y = [&](float v) { return y1 - (y1 - y0) * std::min(v / ymax, 1.f); };
+        for (size_t b = 0; b < bars.size(); b++) {
+            const float top = Y(bars[b]);
+            if (y1 - top < 0.5f) continue;
+            env.list.rect({X(float(b)) + 1, top, X(float(b) + 1) - X(float(b)) - 2, y1 - top}, bar_color, 1.f);
+        }
+        std::vector<slikui::Vec2> pts;
+        for (size_t b = 0; b < line.size(); b++) pts.push_back({X(float(b) + 0.5f), Y(line[b])});
+        if (pts.size() > 1) env.list.polyline(pts.data(), pts.size(), line_color, 1.2f);
+    }
+    const char* widget_type() const override { return "AngleHistogram"; }
+};
+
+// A small X that calls on_click when pressed.
+class close_button : public slikui::Widget {
+public:
+    std::function<void()> on_click;
+    slikui::Size measure(const slikui::Constraints& c) override { return c.clamp({12.f, 12.f}); }
+    bool stretch_cross() const override { return false; }
+    bool on_event(const slikui::Event& e) override {
+        using T = slikui::Event::Type;
+        if (e.type == T::MouseMove) {
+            hover_ = bounds.contains(e.pos);
+            return false;
+        }
+        if (e.type == T::MousePress && e.button == slikui::MouseLeft && bounds.contains(e.pos)) {
+            if (on_click) on_click();
+            return true;
+        }
+        return false;
+    }
+    void paint(const slikui::PaintEnv& env) const override {
+        const slikui::Color c(255, 255, 255, hover_ ? 255 : 170);
+        const slikui::Rect r = bounds.inset(2.5f);
+        env.list.line({r.x, r.y}, {r.right(), r.bottom()}, c, 1.5f);
+        env.list.line({r.right(), r.y}, {r.x, r.bottom()}, c, 1.5f);
+    }
+    const char* widget_type() const override { return "CloseButton"; }
+
+private:
+    bool hover_ = false;
+};
+
+constexpr int kQualityRows = 7;
+
 slikui::Panel& add_overlay(slikui::Widget& parent, const std::string& text, slikui::Label** label) {
     auto& p = parent.add<slikui::Panel>();
     p.set_padding(slikui::Padding::sym(10, 5));
@@ -889,6 +983,11 @@ void open_overlay_popover(slikui::Context& ctx, app_state& st, int v, slikui::Wi
             o.back_faces_only = b;
             changed();
         });
+    panel->add<slikui::Checkbox>("Quality stats (both meshes)", st.show_quality)
+        .on_change([&st, changed](bool b) {
+            st.show_quality = b;
+            changed();
+        });
     ctx.push_popup(std::move(panel), anchor, slikui::PopupDir::Below);
 }
 
@@ -899,11 +998,11 @@ struct ui_refs {
     slikui::Button* remesh = nullptr;
     slikui::ProgressBar* progress = nullptr;
     slikui::Label* status = nullptr;
-    slikui::Table* stats = nullptr;
-    slikui::Plot* histogram = nullptr;
+    slikui::Label* stats[kQualityRows][3] = {};  // quality overlay: name, input, remeshed
+    angle_histogram* histogram = nullptr;
     slikui::Label* caption_left = nullptr;
     slikui::Label* caption_right = nullptr;
-    slikui::Dropdown* samples = nullptr;
+    slikui::ListView* samples = nullptr;
     slikui::Button* save = nullptr;
     slikui::Label* degeneracy_counts[kDegeneracyKinds] = {};
     slikui::Row* degeneracy_rows[kDegeneracyKinds] = {};
@@ -987,34 +1086,36 @@ void update_ui(app_state& st, ui_refs& ui) {
     auto out = [&](const std::string& s) { return have_output ? s : std::string("-"); };
     const int ni = st.input ? st.input->num_triangles() : 0;
     const int vi = st.input ? st.input->num_vertices() : 0;
-    ui.stats->set_rows({
+    auto degen_row = [&](degeneracy d) -> std::vector<std::string> {
+        return {kDegeneracyNames[int(d)], st.input ? with_commas(st.input_degeneracies.count(d)) : std::string("-"),
+                out(with_commas(st.output_degeneracies.count(d)))};
+    };
+    const std::vector<std::vector<std::string>> rows = {
         {"Triangles", with_commas(ni), out(with_commas(st.output.num_triangles()))},
         {"Vertices", with_commas(vi), out(with_commas(st.output.num_vertices()))},
-        {"Mean edge", format("%#.4g", qi.mean_edge_length), out(format("%#.4g", qo.mean_edge_length))},
-        {"Edge spread", format("%.0f%%", 100 * qi.edge_length_cv), out(format("%.0f%%", 100 * qo.edge_length_cv))},
         {"Min angle", format("%.1f deg", qi.worst_min_angle), out(format("%.1f deg", qo.worst_min_angle))},
         {"Angles < 30", format("%.1f%%", 100 * qi.frac_below_30), out(format("%.1f%%", 100 * qo.frac_below_30))},
-    });
+        degen_row(degeneracy::zero_area),
+        degen_row(degeneracy::cap),
+        degen_row(degeneracy::needle),
+    };
+    for (int r = 0; r < kQualityRows; r++)
+        for (int c = 0; c < 3; c++) ui.stats[r][c]->set_text(rows[size_t(r)][size_t(c)]);
 
     // histogram of each triangle's smallest angle: bars for the result,
     // a line for the input
     auto series = [](const quality_stats& q) {
-        std::vector<slikui::Vec2> pts;
-        for (int b = 0; b < quality_stats::kBins; b++)
-            pts.push_back({float((b + 0.5) * quality_stats::kBinWidth), float(100 * q.min_angle_histogram[size_t(b)])});
-        return pts;
+        std::vector<float> v;
+        for (double h : q.min_angle_histogram) v.push_back(float(100 * h));
+        return v;
     };
-    ui.histogram->clear_series();
     float ymax = 10.f;
     for (double h : qi.min_angle_histogram) ymax = std::max(ymax, float(100 * h));
-    if (have_output) {
+    if (have_output)
         for (double h : qo.min_angle_histogram) ymax = std::max(ymax, float(100 * h));
-        ui.histogram->add_series(series(qo), slikui::Color::from_hex(0xFF9A2E));
-    } else {
-        ui.histogram->add_series({}, slikui::Color::from_hex(0xFF9A2E));
-    }
-    if (st.input) ui.histogram->add_series(series(qi), slikui::Color::from_hex(0x8FB2E8));
-    ui.histogram->set_x_range(0.f, 60.f).set_y_range(0.f, ymax * 1.1f);
+    ui.histogram->bars = have_output ? series(qo) : std::vector<float>{};
+    ui.histogram->line = st.input ? series(qi) : std::vector<float>{};
+    ui.histogram->ymax = ymax * 1.1f;
 }
 
 // What the Reset button runs after setting the parameters back to their
@@ -1166,9 +1267,16 @@ int main(int argc, char** argv) {
     auto& sec_mesh = acc.add_section("Mesh", true);
     sec_mesh.set_gap(8);
     const std::vector<std::string> samples = sample_meshes();
-    auto& samples_dd = sec_mesh.add<slikui::Dropdown>();
-    ui.samples = &samples_dd;
-    samples_dd.set_items(samples).set_placeholder("Sample meshes").on_select([&](size_t i) {
+    // A list in its own scroll area rather than a Dropdown: the Dropdown's
+    // popup does not scroll, so samples past the bottom of the window were
+    // unreachable.
+    sec_mesh.add<slikui::Label>("Sample meshes").set_color(ctx.theme().text_dim);
+    auto& samples_scroll = sec_mesh.add<slikui::ScrollArea>();
+    samples_scroll.hint_w_ = 1e5f;  // fill the section's width
+    samples_scroll.hint_h_ = 220.f;
+    auto& samples_list = samples_scroll.add<slikui::ListView>();
+    ui.samples = &samples_list;
+    samples_list.set_items(samples).set_single_click_activate(true).on_activate([&](size_t i) {
         open_mesh(std::string(REMESHER_MESH_DIR) + "/" + samples[i] + ".obj");
     });
     auto& file_row = sec_mesh.add<slikui::Row>();
@@ -1522,20 +1630,6 @@ int main(int argc, char** argv) {
     }
     sec_valence.add<slikui::Label>("Boundary vertices are not counted.").set_color(ctx.theme().text_dim);
 
-    // Quality
-    auto& sec_quality = acc.add_section("Quality", true);
-    sec_quality.set_gap(8);
-    ui.stats = &sec_quality.add<slikui::Table>();
-    ui.stats->set_columns({{"", 104, false}, {"Input", 92, true}, {"Remeshed", 92, true}});
-    sec_quality.add<slikui::Label>("Smallest angle per triangle (% of triangles)").set_color(ctx.theme().text_dim);
-    ui.histogram = &sec_quality.add<slikui::Plot>();
-    ui.histogram->set_bars(true);
-    auto& legend = sec_quality.add<slikui::Row>();
-    legend.set_gap(14);
-    legend.add<slikui::Label>("bars: remeshed").set_color(slikui::Color::from_hex(0xFF9A2E));
-    legend.add<slikui::Label>("line: input").set_color(slikui::Color::from_hex(0x8FB2E8));
-    sec_quality.add<slikui::Label>("0 to 60 deg; equilateral triangles are 60").set_color(ctx.theme().text_dim);
-
     ui.save = &scroll.add<slikui::Button>("Save remeshed mesh...");
     ui.save->on_click([&] {
         if (st.output.empty()) return;
@@ -1588,6 +1682,53 @@ int main(int argc, char** argv) {
     };
     for (unsigned mod : {unsigned(slikui::ModCtrl), unsigned(slikui::ModSuper)})
         ctx.add_shortcut(slikui::Key::Z, mod, undo_edit);
+    // quality stats and histogram, in the view's bottom right corner
+    {
+        const float k = kQualityScale;
+        const float body = 15.f * k, small = 12.f * k;
+        auto& q = root.add<slikui::Panel>();
+        root.quality = &q;
+        q.set_padding(slikui::Padding::sym(10 * k, 8 * k));
+        q.set_gap(4 * k);
+        q.set_background(slikui::Color(0, 0, 0, 150));
+        q.set_radius(7 * k);
+        const slikui::Color dim(255, 255, 255, 160);
+        auto& head = q.add<slikui::Row>();
+        head.set_cross(slikui::CrossMode::Center);
+        head.add<slikui::Label>("Quality").set_font_size(body).set_bold();
+        head.add<slikui::Spacer>();
+        auto& close = head.add<close_button>();
+        close.set_tooltip("Hide (show again from the layers button)");
+        close.on_click = [&st] {
+            st.show_quality = false;
+            st.ui_dirty = true;
+        };
+        const float widths[3] = {104 * k, 92 * k, 92 * k};
+        auto& cols = q.add<slikui::Row>();
+        const char* titles[3] = {"", "Input", "Remeshed"};
+        for (int c = 0; c < 3; c++)
+            cols.add<cell_label>(titles[c], widths[c])
+                .set_font_size(small)
+                .set_color(dim)
+                .set_align(c ? slikui::TextAlign::Right : slikui::TextAlign::Left);
+        for (int r = 0; r < kQualityRows; r++) {
+            auto& row = q.add<slikui::Row>();
+            for (int c = 0; c < 3; c++) {
+                auto& l = row.add<cell_label>("", widths[c]);
+                l.set_font_size(body).set_align(c ? slikui::TextAlign::Right : slikui::TextAlign::Left);
+                ui.stats[r][c] = &l;
+            }
+        }
+        q.add<slikui::Label>("Smallest angle per triangle (% of triangles)").set_font_size(small).set_color(dim);
+        ui.histogram = &q.add<angle_histogram>();
+        ui.histogram->bar_color = slikui::Color::from_hex(0xFF9A2E);
+        ui.histogram->line_color = slikui::Color::from_hex(0x8FB2E8);
+        auto& legend = q.add<slikui::Row>();
+        legend.set_gap(14 * k);
+        legend.add<slikui::Label>("bars: remeshed").set_font_size(small).set_color(slikui::Color::from_hex(0xFF9A2E));
+        legend.add<slikui::Label>("line: input").set_font_size(small).set_color(slikui::Color::from_hex(0x8FB2E8));
+        legend.add<slikui::Label>("0 to 60 deg").set_font_size(small).set_color(dim);
+    }
     root.hint = &add_overlay(root, "drag: rotate  |  right-drag or scroll: zoom  |  middle-drag or shift-drag: pan  |  double-click: fit  |  input: click toggles an edge, shift-click clears a triangle  |  Ctrl/Cmd+Z: undo", nullptr);
 
     // Ctrl+R / Cmd+R remeshes now

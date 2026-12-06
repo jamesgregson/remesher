@@ -2075,6 +2075,23 @@ private:
         const vec3d r0 = s0 ? s0->normal() : vec3d(0.0, 0.0, 0.0);
         const vec3d r1 = s1 ? s1->normal() : vec3d(0.0, 0.0, 0.0);
 
+        // A feature vertex off the input's feature lines (placed there by
+        // something other than a split or a slide) is first moved back onto
+        // the nearest line within reach of its neighbours, searching from
+        // where it is: the search below starts from points along its own
+        // (off-line) tangent and reaches only half its spacing.
+        {
+            vec3d on_line;
+            const double tiny = 1e-6 * m_opts.target_edge_length;
+            if (!m_feature_lines.closest(v->pos(), tiny, r0, r1, on_line)) {
+                const double far = std::max((n[0]->pos() - v->pos()).length(), (n[1]->pos() - v->pos()).length());
+                if (m_feature_lines.closest(v->pos(), far, r0, r1, on_line) && move_is_safe(v, on_line)) {
+                    out = on_line;
+                    return true;
+                }
+            }
+        }
+
         bool found = false;
         vec3d best;
         double best_quality = -1.0;
@@ -2451,28 +2468,35 @@ private:
             projected = pos;
         } else {
             // Feature vertices only ever slide along the original feature
-            // lines, so put this one on a line now. Searching no farther than half the
-            // edge keeps the point between a and b; if no feature line is
-            // that close, keep the midpoint.
+            // lines, so put this one on a line now. Searching no farther
+            // than half the edge keeps the point between a and b. A feature
+            // vertex off its line can't be projected back later, so if no
+            // feature line is that close, or the point on it fails the
+            // checks below, the edge is not split in this pass.
             vec3d on_line;
             const double len = (b->pos() - a->pos()).length();
-            if (m_feature_lines.closest(mid, std::min(0.5 * len, 4.0 * m_opts.target_edge_length), t0->normal(),
-                                        t1->normal(), on_line) &&
-                !near_existing_vertex(on_line, a, b, 1e-3 * len))
-                pos = on_line;
+            if (!m_feature_lines.closest(mid, std::min(0.5 * len, 4.0 * m_opts.target_edge_length), t0->normal(),
+                                         t1->normal(), on_line) ||
+                near_existing_vertex(on_line, a, b, 1e-3 * len))
+                return plan;
+            pos = on_line;
         }
         // Projection can put the new vertex in line with existing ones (e.g.
         // snap it onto a sharp crease), making a new triangle degenerate;
-        // keep the plain midpoint then.
+        // keep the plain midpoint then (not for a feature edge: see above).
         if (split_min_angle(a, b, c, d, pos) < kMinCollapseAngle &&
-            split_min_angle(a, b, c, d, mid) > split_min_angle(a, b, c, d, pos))
+            split_min_angle(a, b, c, d, mid) > split_min_angle(a, b, c, d, pos)) {
+            if (is_feature_edge)
+                return plan;
             pos = mid;
+        }
         // The midpoint of an edge that cuts across a gap in the input (e.g.
         // between two points on the rim of a hole) projects sideways onto
         // the rim, which can turn a new triangle over; fall back to the
-        // midpoint, and don't split if that fails too.
+        // midpoint (not for a feature edge), and don't split if that fails
+        // too.
         if (!split_keeps_orientation(a, b, c, d, t0, t1, pos)) {
-            if (!split_keeps_orientation(a, b, c, d, t0, t1, mid))
+            if (is_feature_edge || !split_keeps_orientation(a, b, c, d, t0, t1, mid))
                 return plan;
             pos = mid;
         }
@@ -2528,13 +2552,14 @@ private:
             return false;
         vertex* c = t0->other(a, b);
         const vec3d mid = (a->pos() + b->pos()) * 0.5;
-        vec3d pos = mid;
-        vec3d on_line;
+        // the new vertex goes on the input's boundary line, or the edge is
+        // not split in this pass (as for feature edges in plan_split)
+        vec3d pos;
         const double len = (b->pos() - a->pos()).length();
-        if (m_feature_lines.closest(mid, std::min(0.5 * len, 4.0 * m_opts.target_edge_length), t0->normal(),
-                                    vec3d(0.0, 0.0, 0.0), on_line) &&
-            !near_existing_vertex(on_line, a, b, 1e-3 * len))
-            pos = on_line;
+        if (!m_feature_lines.closest(mid, std::min(0.5 * len, 4.0 * m_opts.target_edge_length), t0->normal(),
+                                     vec3d(0.0, 0.0, 0.0), pos) ||
+            near_existing_vertex(pos, a, b, 1e-3 * len))
+            return true;
         auto min_angle = [&](const vec3d& p) {
             return std::min(min_triangle_angle(a->pos(), p, c->pos()), min_triangle_angle(p, b->pos(), c->pos()));
         };
@@ -2543,12 +2568,9 @@ private:
                    keeps_orientation(t0->normal(), triangle_normal(p, b->pos(), c->pos()));
         };
         if (min_angle(pos) < kMinCollapseAngle && min_angle(mid) > min_angle(pos))
-            pos = mid;
-        if (!keeps(pos)) {
-            if (!keeps(mid))
-                return false;
-            pos = mid;
-        }
+            return true;
+        if (!keeps(pos))
+            return true;
         vertex* m = m_mesh.add_vertex(pos);
         if (update_mesh_guarded({t0}, {a, m, c, m, b, c})) {
             m_mesh.mark_as_feature(a, m);
