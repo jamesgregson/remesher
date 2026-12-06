@@ -2837,7 +2837,7 @@ private:
     // valence4_fill_quality(): it faces against old_n, tilts past the
     // feature angle from avg or from the triangle across a ring edge that
     // is not a feature, or has an edge across the ring that the mesh
-    // already has.
+    // already has or that is longer than the split limit.
     double ring_triangle_quality(const std::vector<vertex*>& ring, size_t i, size_t j, size_t m,
                                  const vec3d& old_n, const vec3d& avg) const {
         const size_t k = ring.size();
@@ -2860,6 +2860,13 @@ private:
                     return -1.0;
             } else if (m_mesh.tri_for_edge(x, y) || m_mesh.tri_for_edge(y, x)) {
                 return -1.0;
+            } else {
+                // as in try_collapse: no new edge may come out long enough
+                // to split (on a coarse mesh the ring can hold vertices far
+                // away, and an edge to one would be a chord across the input)
+                const double limit = kSplitRatio * target_size((x->pos() + y->pos()) * 0.5);
+                if ((x->pos() - y->pos()).length_squared() > limit * limit)
+                    return -1.0;
             }
         }
         return min_triangle_angle(a->pos(), b->pos(), c->pos());
